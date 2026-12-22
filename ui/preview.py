@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.pdf_file import PdfError, open_pdf
+from ui.thumbnails import Thumbnails
 
 MIN_ZOOM = 0.25
 MAX_ZOOM = 4.0
@@ -46,7 +47,15 @@ class Preview(QWidget):
         self.stack = QStackedWidget()
         self.stack.addWidget(self.message)
         self.stack.addWidget(self.view)
-        layout.addWidget(self.stack)
+
+        self.thumbnails = Thumbnails()
+        self.thumbnails.page_clicked.connect(self._show_page)
+
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        body.addWidget(self.thumbnails)
+        body.addWidget(self.stack)
+        layout.addLayout(body)
 
         self.clear()
 
@@ -118,6 +127,8 @@ class Preview(QWidget):
         # The view keeps the last file's scroll position, so start at the top
         self.view.horizontalScrollBar().setValue(0)
         self.view.verticalScrollBar().setValue(0)
+        self.thumbnails.show()
+        self.thumbnails.show_page(1)
         self._update_buttons()
 
     def clear(self, message="Add a PDF to get started."):
@@ -131,12 +142,14 @@ class Preview(QWidget):
         self.previous_button.setEnabled(False)
         self.next_button.setEnabled(False)
         self.bar.setEnabled(False)
+        self.thumbnails.hide()
         self.message.setText(message)
         self.stack.setCurrentWidget(self.message)
 
     def _set_document(self, document):
         old = self.document
         self.document = document
+        self.thumbnails.set_document(document)
         self.view.setDocument(document or self.empty_document)
         if old is not None:
             old.close()  # lets go of the file on disk
@@ -144,8 +157,16 @@ class Preview(QWidget):
     def _step_page(self, step):
         self.page_box.setValue(self.page_box.value() + step)
 
+    def _show_page(self, number):
+        # A thumbnail was clicked
+        self.page_box.blockSignals(True)
+        self.page_box.setValue(number)
+        self.page_box.blockSignals(False)
+        self._go_to_page(number)
+
     def _go_to_page(self, number):
         self.view.pageNavigator().jump(number - 1, QPointF(), 0)
+        self.thumbnails.show_page(number)
         self._update_buttons()
 
     def _page_changed(self, index):
@@ -155,6 +176,7 @@ class Preview(QWidget):
         self.page_box.blockSignals(True)
         self.page_box.setValue(index + 1)
         self.page_box.blockSignals(False)
+        self.thumbnails.show_page(index + 1)
         self._update_buttons()
 
     def _update_buttons(self):

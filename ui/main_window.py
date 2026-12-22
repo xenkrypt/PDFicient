@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QItemSelectionModel, QSettings, Qt
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -173,7 +173,10 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, str(path))
                 item.setToolTip(str(path))
                 self.file_list.addItem(item)
-            self.file_list.setCurrentItem(item)
+            # Select only this file, so Remove never takes others with it
+            self.file_list.setCurrentItem(
+                item, QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
         if errors:
             QMessageBox.warning(self, "Could not add", "\n".join(errors))
 
