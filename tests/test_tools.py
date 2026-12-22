@@ -114,6 +114,84 @@ def test_encrypted_without_password_still_works(store, tmp_path):
     assert page_widths(store.path(result)) == [101, 101]
 
 
+@pytest.fixture
+def ten_pages(store, tmp_path):
+    """File ID of a 10-page PDF. Page N has width 100 + N."""
+    return store.add(make_pdf(tmp_path / "ten.pdf", range(101, 111)))
+
+
+def widths_of(store, file_ids):
+    return [page_widths(store.path(file_id)) for file_id in file_ids]
+
+
+def split(store, file_id, **options):
+    return run_tool(TOOLS["split"], store, {"file_id": file_id, **options})
+
+
+def extract(store, file_id, pages):
+    return run_tool(TOOLS["extract"], store, {"file_id": file_id, "pages": pages})
+
+
+def test_split_by_ranges(store, ten_pages):
+    results = split(store, ten_pages, ranges="1-3, 7, 9-10")
+
+    assert widths_of(store, results) == [[101, 102, 103], [107], [109, 110]]
+    assert store.path(results[0]).name == "ten pages 1-3.pdf"
+    assert store.path(results[1]).name == "ten page 7.pdf"
+
+
+def test_split_every_n_pages(store, ten_pages):
+    results = split(store, ten_pages, every=4)
+
+    assert widths_of(store, results) == [
+        [101, 102, 103, 104],
+        [105, 106, 107, 108],
+        [109, 110],
+    ]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"ranges": "1-2", "every": 2}, {"every": 0}, {"every": -1}],
+)
+def test_split_needs_one_valid_choice(store, ten_pages, options):
+    with pytest.raises(ToolError):
+        split(store, ten_pages, **options)
+
+
+def test_extract_keeps_order_and_repeats(store, ten_pages):
+    [result] = extract(store, ten_pages, "5,1,1,7-8")
+
+    assert page_widths(store.path(result)) == [105, 101, 101, 107, 108]
+
+
+@pytest.mark.parametrize(
+    "pages, message",
+    [
+        ("0", "Page 0 does not exist"),
+        ("11", "Page 11 does not exist"),
+        ("8-12", "Page 12 does not exist"),
+        ("8-5", "backwards"),
+        ("two", "not a page number"),
+        ("-3", "not a page number"),
+        ("", "at least one"),
+        (" , ", "at least one"),
+    ],
+)
+def test_invalid_pages_create_nothing(store, ten_pages, pages, message):
+    with pytest.raises(ToolError, match=message):
+        extract(store, ten_pages, pages)
+
+    assert not list(store.output_folder.glob("*.pdf"))
+
+
+def test_split_with_one_bad_range_creates_nothing(store, ten_pages):
+    with pytest.raises(ToolError, match="Page 11"):
+        split(store, ten_pages, ranges="1-2,11")
+
+    assert not list(store.output_folder.glob("*.pdf"))
+
+
 def test_every_tool_is_described():
     for name, tool in TOOLS.items():
         assert tool.name == name
