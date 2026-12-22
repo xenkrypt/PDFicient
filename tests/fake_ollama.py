@@ -23,6 +23,7 @@ class FakeOllama:
         self.stall = threading.Event()  # set it to let a stalled reply go on
         self.stall.set()
         self.requests = []  # bodies sent to /api/chat
+        self.tool_calls = []  # (name, arguments) for the next requests with tools
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -49,6 +50,13 @@ class FakeOllama:
                 fake.requests.append(body)
                 fake.stall.wait(20)
                 try:
+                    if "tools" in body:  # one whole answer, not streamed
+                        calls = [fake.tool_calls.pop(0)] if fake.tool_calls else []
+                        calls = [
+                            {"function": {"name": name, "arguments": arguments}}
+                            for name, arguments in calls
+                        ]
+                        return self.send({"message": {"tool_calls": calls}})
                     self.send(
                         *[{"message": {"content": word}} for word in fake.words],
                         {"done": True},

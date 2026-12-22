@@ -321,7 +321,11 @@ class MainWindow(QMainWindow):
 
         self.preview = Preview()
 
-        self.chat_panel = ChatPanel(self._chat_files, self.chat_history, self.index)
+        self.chat_panel = ChatPanel(
+            self._chat_files, self.files, self._all_files, self._confirm_step,
+            self.chat_history, self.index,
+        )
+        self.chat_panel.files_made.connect(self._add_made)
         self.chat_panel.busy_changed.connect(self._update_actions)
         self.chat_panel.source_clicked.connect(self.open_source)
         self.chat_panel.setMinimumWidth(300)
@@ -347,6 +351,43 @@ class MainWindow(QMainWindow):
         """The selected PDFs, for the chat panel."""
         items = sorted(self.file_list.selectedItems(), key=self.file_list.row)
         return [(i.data(Qt.ItemDataRole.UserRole), i.text()) for i in items]
+
+    def _all_files(self):
+        items = map(self.file_list.item, range(self.file_list.count()))
+        return [(i.data(Qt.ItemDataRole.UserRole), i.text()) for i in items]
+
+    def _confirm_step(self, kind, file_id, pages):
+        """Ask before the chat removes pages. Return the pages, or None."""
+        path = self.files.path(file_id)
+        if kind == "delete":
+            listed = ", ".join(map(str, pages[:30])) + ("..." if len(pages) > 30 else "")
+            word = "page" if len(pages) == 1 else "pages"
+            answer = QMessageBox.question(
+                self,
+                "Delete pages",
+                f"Delete {word} {listed} from {path.name}?\n\n"
+                "A new PDF is made. The original is not changed.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return pages if answer == QMessageBox.StandardButton.Yes else None
+        try:
+            document = open_pdf(path)
+        except PdfError as error:
+            QMessageBox.warning(self, "Cannot open", f"{path.name}: {error}")
+            return None
+        dialog = BlankPagesDialog(self, file_id, document, pages)
+        document.close()
+        return dialog.arguments()["pages"] if dialog.exec() else None
+
+    def _add_made(self, paths):
+        """List the files the chat made and show the first of them."""
+        self.add_files(paths)
+        first = self._find(Path(paths[0]).resolve())
+        if first is not None:
+            self.file_list.setCurrentItem(
+                first, QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
 
     def open_source(self, path, page):
         """Show the page an answer came from."""

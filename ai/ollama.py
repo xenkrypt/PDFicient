@@ -171,3 +171,47 @@ def embed(texts, stop=None):
     if len(vectors) != len(texts):
         raise OllamaError("Ollama could not index the text.")
     return vectors
+
+
+def choose_tool(messages, tools, stop):
+    """Ask which tool comes next.
+
+    Returns (text, [(name, arguments)]), or None if stopped.
+    """
+    model = settings.CHAT_MODEL
+    _refuse_cloud(model)
+    _check_is_local(model)
+    body = {
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "stream": False,
+        "think": False,
+        "options": {
+            "num_ctx": settings.CONTEXT_SIZE,
+            "num_predict": 400,  # a tool call is short
+            "temperature": 0,  # the same request should pick the same tool
+        },
+    }
+    if stop.is_set():
+        return None
+    connection = None
+    try:
+        connection, response = _request("POST", "/api/chat", body, stop)
+        message = json.loads(response.read())["message"]
+        calls = [
+            (call["function"]["name"], call["function"].get("arguments") or {})
+            for call in message.get("tool_calls") or []
+        ]
+    except OllamaError:
+        if stop.is_set():
+            return None
+        raise
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        if stop.is_set():
+            return None
+        raise OllamaError("Ollama's answer could not be read.")
+    finally:
+        if connection is not None:
+            connection.close()
+    return None if stop.is_set() else (message.get("content", ""), calls)

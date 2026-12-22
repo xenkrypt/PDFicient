@@ -1,6 +1,7 @@
 """Gives every file an ID, so tools never pass file paths around."""
 import io
 import os
+import threading
 from pathlib import Path
 
 
@@ -13,16 +14,18 @@ class FileStore:
     def __init__(self, output_folder):
         self.output_folder = Path(output_folder)
         self._paths = {}  # file ID -> path
+        self._lock = threading.Lock()  # the agent adds files from its own thread
 
     def add(self, path):
         """Return the ID for a file. The same file always gets the same ID."""
         path = Path(path).resolve()
-        for file_id, known in self._paths.items():
-            if os.path.normcase(known) == os.path.normcase(path):
-                return file_id
-        file_id = f"file{len(self._paths) + 1}"
-        self._paths[file_id] = path
-        return file_id
+        with self._lock:
+            for file_id, known in self._paths.items():
+                if os.path.normcase(known) == os.path.normcase(path):
+                    return file_id
+            file_id = f"file{len(self._paths) + 1}"
+            self._paths[file_id] = path
+            return file_id
 
     def knows(self, path):
         """True if this file already has an ID."""

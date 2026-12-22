@@ -1,4 +1,6 @@
-"""The panel for chatting, summarizing PDFs and asking about them."""
+"""The panel for chatting, running tools and asking about PDFs."""
+import threading
+
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
@@ -16,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ai import ask, chat, ollama, summarize
+from ai import agent, ask, chat, ollama, summarize
 from ai.history import History, HistoryError, new_chat
 from ai.index import Index
 from ui.ai_worker import AiWorker
@@ -24,16 +26,36 @@ from ui.ai_worker import AiWorker
 NAMES = {"user": "You", "assistant": "Assistant"}
 
 
+class Confirmation:
+    """A yes or no that the agent's thread waits for."""
+
+    def __init__(self, kind, file_id, pages):
+        self.kind, self.file_id, self.pages = kind, file_id, pages
+        self.answer = None  # the pages to remove
+        self.done = threading.Event()
+
+
 class ChatPanel(QWidget):
     busy_changed = Signal()  # a reply has started or ended
     source_clicked = Signal(str, int)  # path and page number
+    files_made = Signal(list)  # paths of files a tool made
 
-    def __init__(self, selected_files, history=None, index=None):
-        """selected_files() gives [(path, name)] of the PDFs selected now."""
+    def __init__(
+        self, selected_files, store, all_files, confirm, history=None, index=None
+    ):
+        """selected_files() and all_files() give [(path, name)] of PDFs.
+
+        confirm(tool name, file ID, pages) asks the user before pages are
+        removed and returns the pages to remove, or None.
+        """
         super().__init__()
         self.setObjectName("chatPanel")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.selected_files = selected_files
+        self.store = store
+        self.all_files = all_files
+        self.confirm = confirm
+        self.outcome = None  # how the agent's last request ended
         self.history = history or History()
         self.index = index or Index()
         self.chat = new_chat()
@@ -100,7 +122,9 @@ class ChatPanel(QWidget):
         layout.addWidget(self.ask_box)
 
         self.input = QPlainTextEdit()
-        self.input.setPlaceholderText("Ask something. Shift+Enter for a new line.")
+        self.input.setPlaceholderText(
+            "Ask something, or say what to do. Shift+Enter for a new line."
+        )
         self.input.setFixedHeight(70)
         self.input.setTabChangesFocus(True)
         self.input.installEventFilter(self)
@@ -276,43 +300,64 @@ class ChatPanel(QWidget):
             bar.setValue(bar.maximum())
 
     def _send(self):
+        """Every message goes to the agent first. Questions come back from it."""
         text = self.input.toPlainText().strip()
         if not text or not self.ready or self.worker is not None:
             return
-        if self.ask_box.isChecked():
-            self._ask(text)
-            return
         self.input.clear()
-        history = [*self.chat["messages"], {"role": "user", "content": text}]
+        earlier = list(self.chat["messages"])
+        chosen = self.selected_files()
+        from_documents = self.ask_box.isChecked()
+        selected = {path for path, _ in chosen}
+        files = [
+            (self.store.add(path), name, path in selected)
+            for path, name in self.all_files()
+        ]
+        outcome, result = agent.Outcome(), ask.Answer()
 
         def work(worker, stop):
-            for piece in chat.reply(history, stop):
+            def confirm(kind, file_id, pages):
+                request = Confirmation(kind, file_id, pages)
+                worker.confirm.emit(request)
+                while not request.done.wait(0.1):
+                    if stop.is_set():
+                        return None
+                return request.answer
+
+            agent.run(
+                text, files, earlier, self.store, stop, outcome,
+                show=worker.chunk.emit, made=worker.made.emit, confirm=confirm,
+                progress=worker.status.emit,
+            )
+            if outcome.kind != "question" or stop.is_set():
+                return
+            if not from_documents:
+                history = [*earlier, {"role": "user", "content": text}]
+                pieces = chat.reply(history, stop)
+            elif not chosen:
+                pieces = ["Select one or more PDFs in the file list first."]
+            elif not self.can_ask:
+                model = ollama.settings.EMBED_MODEL
+                pieces = [f"Asking needs {model}. See the note above."]
+            else:
+                pieces = ask.ask(
+                    text, chosen, self.index, stop, result,
+                    progress=worker.status.emit,
+                )
+            for piece in pieces:
                 worker.chunk.emit(piece)
 
+        self.outcome, self.result = outcome, result
         self._start(text, work)
 
-    def _ask(self, question):
-        files = self.selected_files()
-        if not files:
-            self.status.setText("Select one or more PDFs in the file list first.")
-            return
-        if not self.can_ask:
-            self.status.setText(
-                f"Asking needs {ollama.settings.EMBED_MODEL}. See the note above."
-            )
-            return
-        self.input.clear()
-        result = ask.Answer()
-
-        def work(worker, stop):
-            for piece in ask.ask(
-                question, files, self.index, stop, result,
-                progress=worker.status.emit,
-            ):
-                worker.chunk.emit(piece)
-
-        self.result = result
-        self._start(question, work)
+    def _confirm(self, request):
+        try:
+            if not self.stopper.is_set():
+                request.answer = self.confirm(
+                    request.kind, request.file_id, request.pages
+                )
+        finally:
+            request.done.set()  # or the agent would wait for ever
 
     def _summarize(self):
         files = self.selected_files()
@@ -349,6 +394,8 @@ class ChatPanel(QWidget):
         self.worker = AiWorker(lambda worker: work(worker, stop), self)
         self.worker.chunk.connect(self._got_chunk)
         self.worker.status.connect(self.status.setText)
+        self.worker.made.connect(self.files_made)
+        self.worker.confirm.connect(self._confirm)
         self.worker.failed.connect(self._failed)
         self.worker.finished.connect(self._done)
         self.status.setText("Thinking...")
@@ -378,7 +425,9 @@ class ChatPanel(QWidget):
         message = {"role": "assistant", "content": answer}
         if self.result is not None and self.result.sources:
             message["sources"] = self.result.sources
-        self.result = None
+        if self.outcome is not None and self.outcome.memo:
+            message["agent"] = self.outcome.memo
+        self.outcome = self.result = None
         self.chat["messages"].append(message)
         self.worker.deleteLater()
         self.worker = None

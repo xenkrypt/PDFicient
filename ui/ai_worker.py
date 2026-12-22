@@ -6,6 +6,8 @@ class AiWorker(QThread):
     chunk = Signal(str)  # a piece of the reply
     status = Signal(str)
     failed = Signal(str)  # message for the user
+    made = Signal(list)  # paths of new files
+    confirm = Signal(object)  # something to say yes or no to
 
     def __init__(self, work, parent=None):
         """work(worker) does the job and reports through the signals."""

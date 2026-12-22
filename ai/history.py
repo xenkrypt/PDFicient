@@ -23,6 +23,8 @@ def new_chat():
 def _message(saved):
     """One message, keeping only what the app wrote. Raises if it is wrong."""
     message = {"role": str(saved["role"]), "content": str(saved["content"])}
+    if saved.get("agent"):  # what later requests are told about this reply
+        message["agent"] = str(saved["agent"])
     if saved.get("sources"):
         message["sources"] = [
             {"path": str(s["path"]), "name": str(s["name"]), "page": int(s["page"])}

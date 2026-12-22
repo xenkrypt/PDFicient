@@ -65,10 +65,10 @@ class Tool:
     slow: bool = False  # a slow tool is run(store, input, job)
 
 
-def run_tool(tool, store, arguments, job=None):
-    """Check the input, run the tool and return the new file IDs."""
+def check_arguments(tool, arguments):
+    """Return the tool's input as its model, or raise ToolError."""
     try:
-        data = tool.input_model(**arguments)
+        return tool.input_model(**arguments)
     except ValidationError as error:
         first = error.errors()[0]
         message = first["msg"].removeprefix("Value error, ")
@@ -78,6 +78,10 @@ def run_tool(tool, store, arguments, job=None):
             message = f"{field}: {message}"
         raise ToolError(message)
 
+
+def run_tool(tool, store, arguments, job=None):
+    """Check the input, run the tool and return the new file IDs."""
+    data = check_arguments(tool, arguments)
     try:
         if tool.slow:
             return tool.run(store, data, job or Job())
