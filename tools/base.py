@@ -30,6 +30,31 @@ class Results(list):
         self.note = note
 
 
+class Cancelled(ToolError):
+    """The user stopped the tool."""
+
+
+class Job:
+    """Lets a slow tool report how far it is, and be told to stop."""
+
+    def __init__(self, on_progress=None):
+        self.on_progress = on_progress
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+
+    def check(self):
+        if self.cancelled:
+            raise Cancelled("Cancelled. No file was made.")
+
+    def step(self, number, total):
+        """Call before working on page "number" of "total"."""
+        self.check()
+        if self.on_progress:
+            self.on_progress(number, total)
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -37,9 +62,10 @@ class Tool:
     group: str
     input_model: type[BaseModel]
     run: Callable  # run(store, input) -> list of new file IDs
+    slow: bool = False  # a slow tool is run(store, input, job)
 
 
-def run_tool(tool, store, arguments):
+def run_tool(tool, store, arguments, job=None):
     """Check the input, run the tool and return the new file IDs."""
     try:
         data = tool.input_model(**arguments)
@@ -53,6 +79,8 @@ def run_tool(tool, store, arguments):
         raise ToolError(message)
 
     try:
+        if tool.slow:
+            return tool.run(store, data, job or Job())
         return tool.run(store, data)
     except ToolError:
         raise

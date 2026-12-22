@@ -31,25 +31,32 @@ def stamp(writer, numbers, draw, same_on_every_page=True):
     layers = {}  # page size -> layer, so a picture is not stored once per page
     for number in numbers:
         page = writer.pages[number - 1]
-        box = page.cropbox
-        left, bottom = float(box.left), float(box.bottom)
-        width, height = float(box.width), float(box.height)
-        turn = page.rotation % 360
-        seen = (height, width) if turn in (90, 270) else (width, height)
-
+        seen = seen_size(page)
         key = (seen, None if same_on_every_page else number)
         if key not in layers:
             layers[key] = make_page(*seen, draw, number)
+        lay_over(page, layers[key])
 
-        # From "as seen" to the page's own coordinates
-        matrix = {
-            0: (1, 0, 0, 1, left, bottom),
-            90: (0, 1, -1, 0, left + width, bottom),
-            180: (-1, 0, 0, -1, left + width, bottom + height),
-            270: (0, -1, 1, 0, left, bottom + height),
-        }[turn]
-        page.merge_transformed_page(layers[key], matrix)
-        page.compress_content_streams()
+
+def seen_size(page):
+    """Width and height of a page as it is shown, after its rotation."""
+    width, height = float(page.cropbox.width), float(page.cropbox.height)
+    return (height, width) if page.rotation % 360 in (90, 270) else (width, height)
+
+
+def lay_over(page, layer):
+    """Put a layer made for the page "as seen" on top of the page."""
+    left, bottom = float(page.cropbox.left), float(page.cropbox.bottom)
+    width, height = float(page.cropbox.width), float(page.cropbox.height)
+    # From "as seen" to the page's own coordinates
+    matrix = {
+        0: (1, 0, 0, 1, left, bottom),
+        90: (0, 1, -1, 0, left + width, bottom),
+        180: (-1, 0, 0, -1, left + width, bottom + height),
+        270: (0, -1, 1, 0, left, bottom + height),
+    }[page.rotation % 360]
+    page.merge_transformed_page(layer, matrix)
+    page.compress_content_streams()
 
 
 def new_pdf(buffer, width, height):

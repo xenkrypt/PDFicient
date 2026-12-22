@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
+    QPushButton,
     QSizePolicy,
     QSplitter,
     QToolBar,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core import tesseract
 from core.file_store import FileStore, default_output_folder
 from core.pdf_file import PdfError, open_pdf
 from tools.base import ToolError
@@ -41,7 +44,10 @@ from ui.tool_dialogs import (
     PageNumbersDialog,
     PdfToImagesDialog,
     RotateDialog,
+    RunOcrDialog,
+    SearchableDialog,
     SplitDialog,
+    TesseractDialog,
     TextToPdfDialog,
     WatermarkDialog,
 )
@@ -62,6 +68,13 @@ FROM_PDF = {"pdf_to_images": PdfToImagesDialog, "extract_text": ExtractTextDialo
 # and these make a new PDF from other files
 TO_PDF = {"images_to_pdf": ImagesToPdfDialog, "text_to_pdf": TextToPdfDialog}
 
+# The Scans menu. None means the tool has nothing to ask.
+SCAN_TOOLS = {
+    "detect_scans": None,
+    "run_ocr": RunOcrDialog,
+    "searchable_pdf": SearchableDialog,
+}
+
 # How each tool is named on screen, when its own name would read badly
 LABELS = {
     "delete": "Delete pages",
@@ -74,6 +87,9 @@ LABELS = {
     "images_to_pdf": "Images to PDF",
     "text_to_pdf": "Text to PDF",
     "extract_text": "Extract text",
+    "detect_scans": "Find scanned pages",
+    "run_ocr": "Run OCR",
+    "searchable_pdf": "Make searchable PDF",
 }
 
 # Colours for each theme: window, panel, text, muted text, border, highlight, behind pages
@@ -111,7 +127,7 @@ def apply_theme(name):
     app.setStyleSheet(f"""
         QToolBar {{ border: none; border-bottom: 1px solid {border};
                     padding: 6px; spacing: 4px; }}
-        QToolButton {{ padding: 6px 12px; border: none; border-radius: 4px; }}
+        QToolButton {{ padding: 6px 8px; border: none; border-radius: 4px; }}
         QToolButton:hover {{ background: {border}; }}
         QToolButton:disabled {{ color: {muted}; }}
         QToolButton::menu-indicator {{ image: none; }}
@@ -135,7 +151,7 @@ class MainWindow(QMainWindow):
         self.files = FileStore(output_folder or default_output_folder())
         self.runner = None  # the tool that is running, if any
         self.setWindowTitle("PDFicient")
-        self.resize(1000, 680)
+        self.resize(1100, 680)
 
         self.settings = QSettings()
         self.theme = self.settings.value("theme", "dark")
@@ -148,12 +164,19 @@ class MainWindow(QMainWindow):
         thumbnails.itemSelectionChanged.connect(self._update_actions)
         thumbnails.order_changed.connect(self._update_actions)
         self.preview.save_order_button.clicked.connect(self._save_order)
-        self.statusBar()
+        self._build_progress()
+        tesseract.location = self.settings.value("tesseract", "")
+        if tesseract.find() is None:
+            self.statusBar().showMessage(
+                "Tesseract not found, so OCR is off. See Scans > Tesseract location."
+            )
         self._apply_theme()
+        # Never so narrow that toolbar buttons drop out of sight
+        self.setMinimumWidth(self.toolbar.sizeHint().width())
         self._show_selected()
 
     def _build_toolbar(self):
-        toolbar = QToolBar()
+        toolbar = self.toolbar = QToolBar()
         toolbar.setMovable(False)
         toolbar.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         self.addToolBar(toolbar)
@@ -225,6 +248,22 @@ class MainWindow(QMainWindow):
         self.convert_button.setMenu(menu)
         self.convert_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         toolbar.addWidget(self.convert_button)
+
+        menu = QMenu(self)
+        self.scan_actions = []
+        for name, dialog_class in SCAN_TOOLS.items():
+            action = menu.addAction(LABELS[name])
+            action.triggered.connect(
+                lambda _=False, n=name, d=dialog_class: self._scan_tool(n, d)
+            )
+            self.scan_actions.append(action)
+        menu.addSeparator()
+        menu.addAction("Tesseract location...").triggered.connect(self._set_tesseract)
+        self.scans_button = QToolButton()
+        self.scans_button.setText("Scans ▾")
+        self.scans_button.setMenu(menu)
+        self.scans_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        toolbar.addWidget(self.scans_button)
         toolbar.addSeparator()
 
         self.save_action = QAction("Save as", self)
@@ -239,6 +278,16 @@ class MainWindow(QMainWindow):
         self.theme_action = QAction(self)
         self.theme_action.triggered.connect(self._switch_theme)
         toolbar.addAction(self.theme_action)
+
+    def _build_progress(self):
+        self.progress = QProgressBar()
+        self.progress.setFixedWidth(200)
+        self.progress.setTextVisible(False)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self._cancel)
+        for widget in (self.progress, self.cancel_button):
+            self.statusBar().addPermanentWidget(widget)
+            widget.hide()
 
     def _build_body(self):
         sidebar = QWidget()
@@ -354,7 +403,8 @@ class MainWindow(QMainWindow):
 
         self.edit_button.setEnabled(idle and count == 1)
         self.convert_button.setEnabled(idle)
-        for action in self.from_pdf_actions:
+        self.scans_button.setEnabled(idle)
+        for action in self.from_pdf_actions + self.scan_actions:
             action.setEnabled(idle and count == 1)
 
         # While a new order is unsaved, page numbers would be confusing
@@ -408,6 +458,38 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             self._run_tool(name, dialog.arguments())
 
+    def _scan_tool(self, name, dialog_class):
+        item = self._shown_item()
+        file_id = self._shown_id()
+        if dialog_class is None:
+            self._run_tool(name, {"file_id": file_id})
+            return
+        try:
+            languages = tesseract.languages()
+        except tesseract.TesseractError as error:
+            QMessageBox.warning(self, LABELS[name], str(error))
+            return
+        try:
+            document = open_pdf(item.data(Qt.ItemDataRole.UserRole))
+        except PdfError as error:
+            QMessageBox.warning(self, "Cannot open", f"{item.text()}: {error}")
+            return
+        pages = document.pageCount()
+        document.close()
+        dialog = dialog_class(self, file_id, item.text(), pages, languages)
+        if dialog.exec():
+            self._run_tool(name, dialog.arguments())
+
+    def _set_tesseract(self):
+        dialog = TesseractDialog(self)
+        if dialog.exec():
+            tesseract.location = dialog.program.path
+            self.settings.setValue("tesseract", tesseract.location)
+            found = tesseract.find()
+            self.statusBar().showMessage(
+                f"Using {found}" if found else "Tesseract not found, so OCR is off"
+            )
+
     def _to_pdf_tool(self, name, dialog_class):
         dialog = dialog_class(self, self.files.add)
         if dialog.exec():
@@ -458,7 +540,9 @@ class MainWindow(QMainWindow):
     def _run_tool(self, name, arguments):
         label = LABELS.get(name, name.capitalize())
         runner = ToolRunner(TOOLS[name], self.files, arguments, self)
-        if name in FROM_PDF:  # pictures and text are not opened here
+        if name == "detect_scans":
+            runner.succeeded.connect(lambda found: self._show_note(label, found.note))
+        elif name in FROM_PDF or name == "run_ocr":  # these files are not opened
             folder = arguments["folder"]
             runner.succeeded.connect(lambda ids: self._files_saved(label, folder, ids))
         elif name == "compress":
@@ -467,7 +551,14 @@ class MainWindow(QMainWindow):
         else:
             runner.succeeded.connect(lambda ids: self._tool_done(label, ids))
         runner.failed.connect(lambda message: self._tool_failed(label, message))
+        runner.cancelled.connect(lambda: self._tool_cancelled(label))
+        runner.progress.connect(self._show_progress)
         self._start(runner, f"Running {label}...")
+        if TOOLS[name].slow:
+            self.progress.setRange(0, 0)  # moving bar until the first page
+            self.progress.show()
+            self.cancel_button.setEnabled(True)
+            self.cancel_button.show()
 
     def _start(self, runner, message):
         self.runner = runner
@@ -475,7 +566,31 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message)
         runner.start()
 
+    def _show_progress(self, number, total):
+        if self.runner is None or self.runner.job.cancelled:
+            return
+        self.progress.setRange(0, total)
+        self.progress.setValue(number - 1)
+        self.statusBar().showMessage(f"Page {number} of {total}")
+
+    def _cancel(self):
+        if self.runner is not None:
+            self.runner.job.cancel()
+            self.cancel_button.setEnabled(False)
+            self.statusBar().showMessage("Cancelling...")
+
+    def _tool_cancelled(self, label):
+        self._finish_runner()
+        self.statusBar().showMessage(f"{label} cancelled. No file was made.")
+
+    def _show_note(self, label, note):
+        self._finish_runner()
+        self.statusBar().showMessage(f"{label} finished")
+        QMessageBox.information(self, label, note)
+
     def _finish_runner(self):
+        self.progress.hide()
+        self.cancel_button.hide()
         self.runner.wait()
         self.runner.deleteLater()
         self.runner = None
@@ -557,6 +672,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.runner is not None:
+            if hasattr(self.runner, "job"):
+                self.runner.job.cancel()  # a long OCR run should not hold us up
             self.runner.wait()  # let the tool finish writing its file
         super().closeEvent(event)
 

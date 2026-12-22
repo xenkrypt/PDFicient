@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core import tesseract
 from tools.base import Position
 
 
@@ -668,3 +669,83 @@ class FolderPicker(QWidget):
             self.name.setText(path)
             self.name.setToolTip(path)
             QSettings().setValue("folder", path)
+
+
+class RunOcrDialog(FormDialog):
+    def __init__(self, parent, file_id, name, page_count, languages):
+        label = _file_label(name, page_count)
+        super().__init__(parent, "Run OCR", "Read text", label)
+        self.file_id = file_id
+        self.language = _language_box(languages)
+        self.pages = QLineEdit("all")
+        self.folder = FolderPicker()
+        self.form.addRow("Language", self.language)
+        self.form.addRow("Pages", self.pages)
+        self.form.addRow("Save in", self.folder)
+
+    def arguments(self):
+        return {
+            "file_id": self.file_id,
+            "language": self.language.currentData(),
+            "pages": self.pages.text(),
+            "folder": self.folder.path,
+        }
+
+
+class SearchableDialog(FormDialog):
+    def __init__(self, parent, file_id, name, page_count, languages):
+        label = _file_label(name, page_count)
+        super().__init__(parent, "Make searchable PDF", "Make searchable", label)
+        self.file_id = file_id
+        self.language = _language_box(languages)
+        self.pages = QLineEdit("all")
+        self.form.addRow("Language", self.language)
+        self.form.addRow("Pages", self.pages)
+        note = QLabel("Only scanned pages among these are read.")
+        note.setWordWrap(True)
+        self.body.addWidget(note)
+
+    def arguments(self):
+        return {
+            "file_id": self.file_id,
+            "language": self.language.currentData(),
+            "pages": self.pages.text(),
+        }
+
+
+class TesseractDialog(FormDialog):
+    """The setting that says where tesseract.exe is."""
+
+    def __init__(self, parent):
+        super().__init__(parent, "Tesseract location", "Save")
+        self.program = FilePicker(
+            "Find tesseract.exe", "Programs (*.exe)", "Found automatically"
+        )
+        self.program.path = tesseract.location
+        self.program.name.setText(tesseract.location)
+        automatic = QPushButton("Find automatically")
+        automatic.setAutoDefault(False)
+        automatic.clicked.connect(self._automatic)
+        self.form.addRow("tesseract.exe", self.program)
+        self.form.addRow("", automatic)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.body.addWidget(self.status)
+        found = tesseract.find()
+        self.status.setText(
+            f"In use now: {found}" if found else tesseract.INSTALL_HELP
+        )
+
+    def _automatic(self):
+        self.program.path = ""
+        self.program.name.clear()
+
+
+def _language_box(languages):
+    names = {"eng": "English"}
+    box = QComboBox()
+    for code in languages:
+        box.addItem(names.get(code, code), code)
+    box.setCurrentIndex(max(box.findData("eng"), 0))
+    return box
