@@ -30,6 +30,7 @@ from core.pdf_file import PdfError, open_pdf
 from tools.base import ToolError
 from tools.metadata import read_metadata
 from tools.registry import TOOLS
+from ui.chat_panel import ChatPanel
 from ui.preview import Preview
 from ui.tool_dialogs import (
     AddImageDialog,
@@ -130,6 +131,8 @@ def apply_theme(name):
         QToolButton {{ padding: 6px 8px; border: none; border-radius: 4px; }}
         QToolButton:hover {{ background: {border}; }}
         QToolButton:disabled {{ color: {muted}; }}
+        QToolButton:checked {{ background: {border}; }}
+        QWidget#chatPanel {{ background: {panel}; }}
         QToolButton::menu-indicator {{ image: none; }}
         QListWidget#thumbnails::item {{ padding: 4px; }}
         QListWidget {{ background: {panel}; border: none;
@@ -146,10 +149,11 @@ def apply_theme(name):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, output_folder=None):
+    def __init__(self, output_folder=None, chat_history=None):
         super().__init__()
         self.files = FileStore(output_folder or default_output_folder())
         self.runner = None  # the tool that is running, if any
+        self.chat_history = chat_history
         self.setWindowTitle("PDFicient")
         self.resize(1100, 680)
 
@@ -271,6 +275,12 @@ class MainWindow(QMainWindow):
         self.save_action.triggered.connect(self._save_as)
         toolbar.addAction(self.save_action)
 
+        self.chat_action = QAction("Chat", self)
+        self.chat_action.setCheckable(True)
+        self.chat_action.setShortcut(QKeySequence("Ctrl+L"))
+        self.chat_action.toggled.connect(self._show_chat)
+        toolbar.addAction(self.chat_action)
+
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
@@ -310,13 +320,32 @@ class MainWindow(QMainWindow):
 
         self.preview = Preview()
 
-        splitter = QSplitter()
+        self.chat_panel = ChatPanel(self._chat_file, self.chat_history)
+        self.chat_panel.setMinimumWidth(300)
+        self.chat_panel.hide()
+
+        splitter = self.splitter = QSplitter()
         splitter.addWidget(sidebar)
         splitter.addWidget(self.preview)
+        splitter.addWidget(self.chat_panel)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([240, 760])
+        splitter.setSizes([240, 760, 340])
         splitter.setChildrenCollapsible(False)
         self.setCentralWidget(splitter)
+
+    def _show_chat(self, shown):
+        if shown and self.width() < 1280:
+            self.resize(1280, self.height())  # room for the preview and the chat
+        self.chat_panel.setVisible(shown)
+        if shown:
+            self.chat_panel.check_setup()
+
+    def _chat_file(self):
+        """The one selected PDF, for the chat panel to summarize."""
+        if len(self.file_list.selectedItems()) != 1:
+            return None
+        item = self._shown_item()
+        return item.data(Qt.ItemDataRole.UserRole), item.text()
 
     def _apply_theme(self):
         apply_theme(self.theme)
@@ -671,6 +700,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved {target.name}")
 
     def closeEvent(self, event):
+        self.chat_panel.shut_down()
         if self.runner is not None:
             if hasattr(self.runner, "job"):
                 self.runner.job.cancel()  # a long OCR run should not hold us up
