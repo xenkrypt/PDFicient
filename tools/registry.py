@@ -1,4 +1,5 @@
 """The list of all tools."""
-from tools import extract, merge, split
+from tools import delete, extract, merge, remove_blank, reorder, rotate, split
 
-TOOLS = {module.TOOL.name: module.TOOL for module in [merge, split, extract]}
+MODULES = [merge, split, extract, delete, reorder, rotate, remove_blank]
+TOOLS = {module.TOOL.name: module.TOOL for module in MODULES}

@@ -3,7 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ValidationError
-from pypdf import PasswordType, PdfReader
+from pypdf import PasswordType, PdfReader, PdfWriter
 
 
 class ToolError(Exception):
@@ -63,3 +63,26 @@ def read_pdf(store, file_id):
     if pages == 0:
         raise ToolError(damaged)
     return reader
+
+
+def check_pages(numbers, page_count):
+    """Return the chosen page numbers in order, without repeats."""
+    if not numbers:
+        raise ToolError("Choose at least one page.")
+    for number in numbers:
+        if not 1 <= number <= page_count:
+            raise ToolError(
+                f"Page {number} does not exist. Pages go from 1 to {page_count}."
+            )
+    return sorted(set(numbers))
+
+
+def remove_pages(store, reader, numbers, name):
+    """Save the PDF without these pages and return the new file IDs."""
+    count = len(reader.pages)
+    gone = set(check_pages(numbers, count))
+    if len(gone) == count:
+        raise ToolError("You cannot remove every page.")
+    writer = PdfWriter()
+    writer.append(reader, pages=[i for i in range(count) if i + 1 not in gone])
+    return [store.save(writer, name)]

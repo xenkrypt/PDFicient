@@ -24,8 +24,21 @@ from core.file_store import FileStore, default_output_folder
 from core.pdf_file import PdfError, open_pdf
 from tools.registry import TOOLS
 from ui.preview import Preview
-from ui.tool_dialogs import ExtractDialog, MergeDialog, SplitDialog
-from ui.tool_runner import ToolRunner
+from ui.tool_dialogs import (
+    BlankPagesDialog,
+    ExtractDialog,
+    MergeDialog,
+    RotateDialog,
+    SplitDialog,
+)
+from ui.tool_runner import BlankFinder, ToolRunner
+
+# How each tool is named on screen, when its own name would read badly
+LABELS = {
+    "delete": "Delete pages",
+    "reorder": "Reorder",
+    "remove_blank": "Remove blank pages",
+}
 
 # Colours for each theme: window, panel, text, muted text, border, highlight, behind pages
 THEMES = {
@@ -65,6 +78,7 @@ def apply_theme(name):
         QToolButton {{ padding: 6px 12px; border: none; border-radius: 4px; }}
         QToolButton:hover {{ background: {border}; }}
         QToolButton:disabled {{ color: {muted}; }}
+        QListWidget#thumbnails::item {{ padding: 4px; }}
         QListWidget {{ background: {panel}; border: none;
                        border-right: 1px solid {border}; padding: 6px; outline: 0; }}
         QListWidget::item {{ padding: 8px; border-radius: 4px; }}
@@ -93,6 +107,10 @@ class MainWindow(QMainWindow):
 
         self._build_toolbar()
         self._build_body()
+        thumbnails = self.preview.thumbnails
+        thumbnails.itemSelectionChanged.connect(self._update_actions)
+        thumbnails.order_changed.connect(self._update_actions)
+        self.preview.save_order_button.clicked.connect(self._save_order)
         self.statusBar()
         self._apply_theme()
         self._show_selected()
@@ -125,6 +143,18 @@ class MainWindow(QMainWindow):
             lambda: self._page_tool("extract", ExtractDialog)
         )
         toolbar.addActions([self.merge_action, self.split_action, self.extract_action])
+        toolbar.addSeparator()
+
+        self.delete_action = QAction("Delete pages", self)
+        self.delete_action.setToolTip("Select pages in the thumbnails first.")
+        self.delete_action.triggered.connect(self._delete_pages)
+        self.rotate_action = QAction("Rotate", self)
+        self.rotate_action.setToolTip("Select pages in the thumbnails first.")
+        self.rotate_action.triggered.connect(self._rotate_pages)
+        self.blank_action = QAction("Remove blanks", self)
+        self.blank_action.setToolTip("Find blank pages and choose which to remove.")
+        self.blank_action.triggered.connect(self._find_blanks)
+        toolbar.addActions([self.delete_action, self.rotate_action, self.blank_action])
         toolbar.addSeparator()
 
         self.save_action = QAction("Save as", self)
@@ -244,8 +274,21 @@ class MainWindow(QMainWindow):
         self.add_action.setEnabled(idle)
         self.remove_action.setEnabled(idle and count > 0)
         self.merge_action.setEnabled(idle and count >= 2)
-        for action in (self.split_action, self.extract_action, self.save_action):
+        for action in (
+            self.split_action,
+            self.extract_action,
+            self.blank_action,
+            self.save_action,
+        ):
             action.setEnabled(idle and count == 1)
+
+        # While a new order is unsaved, page numbers would be confusing
+        thumbnails = self.preview.thumbnails
+        chosen = bool(thumbnails.selectedItems()) and not thumbnails.is_reordered()
+        for action in (self.delete_action, self.rotate_action):
+            action.setEnabled(idle and count == 1 and chosen)
+        self.preview.save_order_button.setEnabled(idle)
+        thumbnails.setDragEnabled(idle)
 
     def _merge(self):
         items = sorted(self.file_list.selectedItems(), key=self.file_list.row)
@@ -271,14 +314,60 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             self._run_tool(name, dialog.arguments())
 
+    def _shown_id(self):
+        return self.files.add(self._shown_item().data(Qt.ItemDataRole.UserRole))
+
+    def _delete_pages(self):
+        pages = self.preview.thumbnails.selected_pages()
+        self._run_tool("delete", {"file_id": self._shown_id(), "pages": pages})
+
+    def _rotate_pages(self):
+        pages = self.preview.thumbnails.selected_pages()
+        dialog = RotateDialog(self, self._shown_id(), pages)
+        if dialog.exec():
+            self._run_tool("rotate", dialog.arguments())
+
+    def _save_order(self):
+        order = self.preview.thumbnails.order()
+        self._run_tool("reorder", {"file_id": self._shown_id(), "order": order})
+
+    def _find_blanks(self):
+        file_id = self._shown_id()
+        label = LABELS["remove_blank"]
+        finder = BlankFinder(self.files, file_id, self)
+        finder.succeeded.connect(lambda pages: self._blanks_found(file_id, pages))
+        finder.failed.connect(lambda message: self._tool_failed(label, message))
+        self._start(finder, "Looking for blank pages...")
+
+    def _blanks_found(self, file_id, pages):
+        self._finish_runner()
+        if not pages:
+            self.statusBar().showMessage("No blank pages found")
+            return
+        self.statusBar().clearMessage()
+        path = self.files.path(file_id)
+        try:
+            document = open_pdf(path)
+        except PdfError as error:
+            QMessageBox.warning(self, "Cannot open", f"{path.name}: {error}")
+            return
+        dialog = BlankPagesDialog(self, file_id, document, pages)
+        document.close()
+        if dialog.exec():
+            self._run_tool("remove_blank", dialog.arguments())
+
     def _run_tool(self, name, arguments):
-        label = name.capitalize()
-        self.runner = ToolRunner(TOOLS[name], self.files, arguments, self)
-        self.runner.succeeded.connect(lambda ids: self._tool_done(label, ids))
-        self.runner.failed.connect(lambda message: self._tool_failed(label, message))
+        label = LABELS.get(name, name.capitalize())
+        runner = ToolRunner(TOOLS[name], self.files, arguments, self)
+        runner.succeeded.connect(lambda ids: self._tool_done(label, ids))
+        runner.failed.connect(lambda message: self._tool_failed(label, message))
+        self._start(runner, f"Running {label}...")
+
+    def _start(self, runner, message):
+        self.runner = runner
         self._update_actions()
-        self.statusBar().showMessage(f"Running {label}...")
-        self.runner.start()
+        self.statusBar().showMessage(message)
+        runner.start()
 
     def _finish_runner(self):
         self.runner.wait()

@@ -2,10 +2,12 @@
 
 Each dialog has arguments(), which gives the input for the tool.
 """
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -118,6 +120,81 @@ class ExtractDialog(ToolDialog):
 
     def arguments(self):
         return {"file_id": self.file_id, "pages": self.pages.text()}
+
+
+class RotateDialog(ToolDialog):
+    def __init__(self, parent, file_id, pages):
+        super().__init__(parent, "Rotate pages", "Rotate")
+        self.file_id = file_id
+        self.pages = pages
+        label = QLabel("Turn " + _page_list(pages))
+        label.setWordWrap(True)
+        self.body.addWidget(label)
+        self.angle = QComboBox()
+        self.angle.addItem("90° to the right", 90)
+        self.angle.addItem("180°", 180)
+        self.angle.addItem("90° to the left", 270)
+        self.body.addWidget(self.angle)
+
+    def arguments(self):
+        return {
+            "file_id": self.file_id,
+            "pages": self.pages,
+            "angle": self.angle.currentData(),
+        }
+
+
+class BlankPagesDialog(ToolDialog):
+    """Shows the pages that look blank. Only ticked pages are removed."""
+
+    def __init__(self, parent, file_id, document, pages):
+        super().__init__(parent, "Remove blank pages", "Remove ticked pages")
+        self.file_id = file_id
+        label = QLabel("These pages look blank. Untick any you want to keep.")
+        label.setWordWrap(True)
+        self.body.addWidget(label)
+
+        self.list = QListWidget()
+        self.list.setIconSize(QSize(90, 120))
+        self.list.setMinimumHeight(300)
+        for number in pages:
+            item = QListWidgetItem(_page_image(document, number - 1), f"Page {number}")
+            item.setData(Qt.ItemDataRole.UserRole, number)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.list.addItem(item)
+        self.body.addWidget(self.list)
+
+    def arguments(self):
+        items = [self.list.item(row) for row in range(self.list.count())]
+        return {
+            "file_id": self.file_id,
+            "pages": [
+                item.data(Qt.ItemDataRole.UserRole)
+                for item in items
+                if item.checkState() == Qt.CheckState.Checked
+            ],
+        }
+
+
+def _page_image(document, index):
+    size = document.pagePointSize(index).toSize()
+    size.scale(90, 120, Qt.AspectRatioMode.KeepAspectRatio)
+    pixmap = QPixmap(size)
+    pixmap.fill(QColor("white"))
+    painter = QPainter(pixmap)
+    painter.drawImage(0, 0, document.render(index, size))
+    painter.setPen(QColor("#a8abb0"))
+    painter.drawRect(pixmap.rect().adjusted(0, 0, -1, -1))
+    painter.end()
+    icon = QIcon(pixmap)
+    icon.addPixmap(pixmap, QIcon.Mode.Selected)
+    return icon
+
+
+def _page_list(pages):
+    word = "page " if len(pages) == 1 else "pages "
+    return word + ", ".join(str(number) for number in pages)
 
 
 def _file_label(name, page_count):

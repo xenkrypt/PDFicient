@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSpinBox,
     QStackedWidget,
     QToolButton,
@@ -50,10 +51,11 @@ class Preview(QWidget):
 
         self.thumbnails = Thumbnails()
         self.thumbnails.page_clicked.connect(self._show_page)
+        self.thumbnails.order_changed.connect(self._update_order_buttons)
 
         body = QHBoxLayout()
         body.setSpacing(0)
-        body.addWidget(self.thumbnails)
+        body.addLayout(self._build_page_column())
         body.addWidget(self.stack)
         layout.addLayout(body)
 
@@ -98,6 +100,27 @@ class Preview(QWidget):
         row.addWidget(self.zoom_in_button)
         row.addWidget(self.fit_button)
         return self.bar
+
+    def _build_page_column(self):
+        column = QVBoxLayout()
+        column.setSpacing(0)
+        column.addWidget(self.thumbnails)
+
+        # Shown only after pages have been dragged into a new order
+        self.order_bar = QWidget()
+        buttons = QVBoxLayout(self.order_bar)
+        self.save_order_button = QPushButton("Save new order")
+        self.reset_order_button = QPushButton("Reset")
+        self.reset_order_button.clicked.connect(self.thumbnails.reset_order)
+        buttons.addWidget(self.save_order_button)
+        buttons.addWidget(self.reset_order_button)
+        self.order_bar.setFixedWidth(self.thumbnails.width())
+        self.order_bar.hide()
+        column.addWidget(self.order_bar)
+        return column
+
+    def _update_order_buttons(self):
+        self.order_bar.setVisible(self.thumbnails.is_reordered())
 
     def _button(self, text, action):
         button = QToolButton()
@@ -150,6 +173,7 @@ class Preview(QWidget):
         old = self.document
         self.document = document
         self.thumbnails.set_document(document)
+        self.order_bar.hide()
         self.view.setDocument(document or self.empty_document)
         if old is not None:
             old.close()  # lets go of the file on disk
