@@ -1,0 +1,51 @@
+"""Gives every file an ID, so tools never pass file paths around."""
+import os
+from pathlib import Path
+
+
+def default_output_folder():
+    """Where new files are made. Not in Documents, which OneDrive may upload."""
+    return Path(os.environ["LOCALAPPDATA"]) / "PDFicient" / "output"
+
+
+class FileStore:
+    def __init__(self, output_folder):
+        self.output_folder = Path(output_folder)
+        self._paths = {}  # file ID -> path
+
+    def add(self, path):
+        """Return the ID for a file. The same file always gets the same ID."""
+        path = Path(path).resolve()
+        for file_id, known in self._paths.items():
+            if os.path.normcase(known) == os.path.normcase(path):
+                return file_id
+        file_id = f"file{len(self._paths) + 1}"
+        self._paths[file_id] = path
+        return file_id
+
+    def path(self, file_id):
+        """Return the path for an ID. Raises KeyError for an unknown ID."""
+        return self._paths[file_id]
+
+    def save(self, writer, name):
+        """Write a new PDF to the output folder and return its ID.
+
+        An existing file is never replaced: "merged.pdf" is followed by
+        "merged (2).pdf".
+        """
+        self.output_folder.mkdir(parents=True, exist_ok=True)
+        stem, suffix = Path(name).stem, Path(name).suffix
+        path = self.output_folder / name
+        number = 1
+        while path.exists():
+            number += 1
+            path = self.output_folder / f"{stem} ({number}){suffix}"
+
+        with path.open("xb") as stream:  # "x" refuses to overwrite
+            try:
+                writer.write(stream)
+            except BaseException:
+                stream.close()
+                path.unlink()  # do not leave a half-written file
+                raise
+        return self.add(path)

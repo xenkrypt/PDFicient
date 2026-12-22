@@ -1,1 +1,4 @@
 PySide6==6.12.1
+pypdf[crypto]==7.4.2
+pydantic==2.14.4
+pytest==9.2.0
