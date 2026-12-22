@@ -56,6 +56,22 @@ class ToolDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class ReportDialog(QDialog):
+    """Shows a long result as plain text that can be copied."""
+
+    def __init__(self, parent, title, text):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(640, 480)
+        layout = QVBoxLayout(self)
+        self.text = QPlainTextEdit(text)
+        self.text.setReadOnly(True)
+        layout.addWidget(self.text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class MergeDialog(ToolDialog):
     def __init__(self, parent, files):
         """files is a list of (file ID, name) pairs."""

@@ -18,20 +18,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ai import agent, ask, chat, ollama, summarize
+from ai import agent, ask, chat, extract, ollama, summarize
 from ai.history import History, HistoryError, new_chat
 from ai.index import Index
+from ai.ocr_offer import OcrOffer
+from core.fields import DEFAULT_FIELDS
+from tools.base import ToolError
 from ui.ai_worker import AiWorker
 
 NAMES = {"user": "You", "assistant": "Assistant"}
 
 
 class Confirmation:
-    """A yes or no that the agent's thread waits for."""
+    """Something to ask the user that a worker thread waits for."""
 
     def __init__(self, kind, file_id, pages):
         self.kind, self.file_id, self.pages = kind, file_id, pages
-        self.answer = None  # the pages to remove
+        self.answer = None  # the pages or files to go ahead with
         self.done = threading.Event()
 
 
@@ -45,8 +48,8 @@ class ChatPanel(QWidget):
     ):
         """selected_files() and all_files() give [(path, name)] of PDFs.
 
-        confirm(tool name, file ID, pages) asks the user before pages are
-        removed and returns the pages to remove, or None.
+        confirm(kind, file ID, pages) asks the user for a yes or for files,
+        as ai.agent.run describes.
         """
         super().__init__()
         self.setObjectName("chatPanel")
@@ -56,6 +59,7 @@ class ChatPanel(QWidget):
         self.all_files = all_files
         self.confirm = confirm
         self.outcome = None  # how the agent's last request ended
+        self.ocr = OcrOffer()  # remembers what was answered for each scan
         self.history = history or History()
         self.index = index or Index()
         self.chat = new_chat()
@@ -316,18 +320,11 @@ class ChatPanel(QWidget):
         outcome, result = agent.Outcome(), ask.Answer()
 
         def work(worker, stop):
-            def confirm(kind, file_id, pages):
-                request = Confirmation(kind, file_id, pages)
-                worker.confirm.emit(request)
-                while not request.done.wait(0.1):
-                    if stop.is_set():
-                        return None
-                return request.answer
-
             agent.run(
                 text, files, earlier, self.store, stop, outcome,
-                show=worker.chunk.emit, made=worker.made.emit, confirm=confirm,
-                progress=worker.status.emit,
+                show=worker.chunk.emit, made=worker.made.emit,
+                confirm=self._asker(worker, stop), progress=worker.status.emit,
+                index=self.index if self.can_ask else None, ocr=self.ocr,
             )
             if outcome.kind != "question" or stop.is_set():
                 return
@@ -340,8 +337,19 @@ class ChatPanel(QWidget):
                 model = ollama.settings.EMBED_MODEL
                 pieces = [f"Asking needs {model}. See the note above."]
             else:
+                readable = [
+                    self._readable(worker, stop, file_id)
+                    for file_id, _, selected in files
+                    if selected
+                ]
+                if stop.is_set():
+                    return
+                documents = [
+                    (str(self.store.path(i)), self.store.path(i).name)
+                    for i in readable
+                ]
                 pieces = ask.ask(
-                    text, chosen, self.index, stop, result,
+                    text, documents, self.index, stop, result,
                     progress=worker.status.emit,
                 )
             for piece in pieces:
@@ -349,6 +357,31 @@ class ChatPanel(QWidget):
 
         self.outcome, self.result = outcome, result
         self._start(text, work)
+
+    def _asker(self, worker, stop):
+        """A confirm() that a worker thread can call and wait on."""
+        def confirm(kind, file_id, pages):
+            request = Confirmation(kind, file_id, pages)
+            worker.confirm.emit(request)
+            while not request.done.wait(0.1):
+                if stop.is_set():
+                    return None
+            return request.answer
+
+        return confirm
+
+    def _readable(self, worker, stop, file_id, choice="all"):
+        """Offer OCR for a scan. Return the file ID to read."""
+        try:
+            new_id, path = self.ocr.offer(
+                self.store, file_id, stop, self._asker(worker, stop),
+                worker.chunk.emit, worker.status.emit, choice,
+            )
+        except ToolError:
+            return file_id  # reading it will say what is wrong
+        if path is not None:
+            worker.made.emit([path])
+        return new_id
 
     def _confirm(self, request):
         try:
@@ -368,9 +401,16 @@ class ChatPanel(QWidget):
         choice = self.pages.text()
         which = "" if choice.strip().lower() == "all" else f", pages {choice}"
 
+        file_id = self.store.add(path)
+
         def work(worker, stop):
+            readable = self._readable(worker, stop, file_id, choice)
+            if stop.is_set():
+                return
             worker.status.emit("Reading the PDF...")
-            pages, unreadable = summarize.read_pdf_pages(path, choice)
+            pages, unreadable = summarize.read_pdf_pages(
+                self.store.path(readable), choice
+            )
             if unreadable:
                 worker.chunk.emit(summarize.ocr_advice(unreadable) + "\n\n")
             if not pages:
@@ -379,6 +419,32 @@ class ChatPanel(QWidget):
                 worker.chunk.emit(piece)
 
         self._start(f"Summarize {name}{which}", work)
+
+    def to_excel(self, files):
+        """Read invoices [(path, name)], then let the user check and save them."""
+        if self.worker is not None:
+            self.status.setText("Wait for the current reply to finish.")
+            return
+        names = self.confirm("excel_fields", None, DEFAULT_FIELDS)
+        if not names:
+            return
+        ids = [self.store.add(path) for path, _ in files]
+
+        def work(worker, stop):
+            asker = self._asker(worker, stop)
+            invoices = extract.read_invoices(
+                self.store, ids, names, stop, self.ocr, asker,
+                worker.chunk.emit, worker.status.emit,
+            )
+            if not invoices:
+                return
+            done = asker("excel_review", None, (names, invoices))
+            if not stop.is_set():
+                worker.chunk.emit("\n" + (done or "Nothing was written to Excel."))
+
+        count = len(files)
+        which = files[0][1] if count == 1 else f"{count} files"
+        self._start(f"Put {', '.join(names)} from {which} into Excel", work)
 
     def _start(self, request, work):
         if not self.chat["messages"]:
@@ -423,8 +489,11 @@ class ChatPanel(QWidget):
         if stopped:
             answer = f"{answer}\n[stopped]".strip()
         message = {"role": "assistant", "content": answer}
-        if self.result is not None and self.result.sources:
-            message["sources"] = self.result.sources
+        sources = self.result.sources if self.result is not None else []
+        if self.outcome is not None:
+            sources = self.outcome.sources + sources
+        if sources:
+            message["sources"] = sources
         if self.outcome is not None and self.outcome.memo:
             message["agent"] = self.outcome.memo
         self.outcome = self.result = None

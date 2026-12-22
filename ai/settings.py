@@ -6,6 +6,8 @@ CHAT_MODEL = "qwen3.5:4b"  # for a smaller one, try "qwen3.5:2b"
 EMBED_MODEL = "nomic-embed-text"
 
 CONTEXT_SIZE = 4096  # tokens the model can see at once; suits 8 GB of RAM
+# Used only for a request that needs so many tools that they do not fit above
+LARGE_CONTEXT_SIZE = 8192
 REPLY_TOKENS = 1024  # room kept for the answer
 
 CHUNK_TOKENS = 300  # size of one searchable piece of a PDF

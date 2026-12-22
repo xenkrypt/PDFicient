@@ -1,4 +1,4 @@
-"""The agent with the page tools. A scripted fake model stands in for Ollama."""
+"""The agent flow. A scripted fake model stands in for Ollama."""
 import threading
 import time
 
@@ -23,14 +23,26 @@ class Model:
     """Makes the given calls in order, then says it is done.
 
     A step is (tool, arguments), None for a plain reply, or a function of the
-    messages so far that returns either of those.
+    messages so far that returns either of those. The first question, which
+    groups of tools are needed, is answered with "groups" and is not a step.
     """
 
-    def __init__(self, *steps):
+    def __init__(self, *steps, groups=tuple(agent_tools.GROUPS)):
         self.steps = list(steps)
-        self.seen = []  # the messages of every request
+        self.groups = groups
+        self.picks = []  # the messages of each choice of groups
+        self.seen = []  # the messages of every other request
+        self.offered = []  # the tool names shown each time
 
     def __call__(self, messages, tools, stop):
+        names = [tool["function"]["name"] for tool in tools]
+        if "use_groups" in names:
+            self.picks.append(messages)
+            if not self.groups:
+                step = self.steps.pop(0) if self.steps else None
+                return "", [step] if step else []
+            return "", [("use_groups", {"groups": list(self.groups)})]
+        self.offered.append(names)
         self.seen.append(messages)
         step = self.steps.pop(0) if self.steps else None
         if callable(step):
@@ -47,6 +59,8 @@ class Chat:
 
     def __init__(self, store, tmp_path, yes=True):
         self.store, self.folder, self.yes = store, tmp_path, yes
+        self.picked = None  # the paths "chosen" when the user is asked for files
+        self.extra = {}  # more arguments for agent.run
         self.files = []
         self.shown, self.made, self.asked = "", [], []
         self.stop = ollama.Stop()
@@ -57,6 +71,9 @@ class Chat:
         return file_id
 
     def confirm(self, kind, file_id, pages):
+        if file_id is None:  # pictures or a text file are wanted
+            self.asked.append((kind, None, None))
+            return self.picked
         self.asked.append((kind, self.store.path(file_id).name, pages))
         if callable(self.yes):
             return self.yes(pages)
@@ -71,6 +88,7 @@ class Chat:
         agent.run(
             request, self.files, list(history), self.store, self.stop, outcome,
             show=show, made=self.made.extend, confirm=self.confirm, model=model,
+            **self.extra,
         )
         return outcome
 
@@ -410,7 +428,7 @@ def test_stop_before_the_first_step(chat):
     model = Model(rotate())
 
     assert chat.run("turn page 1 right", model).kind == "stopped"
-    assert model.seen == [] and chat.made == []
+    assert model.picks == model.seen == [] and chat.made == []
 
 
 def test_stop_between_steps_keeps_what_was_made(chat):
@@ -450,20 +468,21 @@ def fake(monkeypatch):
 def test_tool_choice_over_the_connection(fake):
     fake.tool_calls = [rotate()]
 
-    _, calls = ollama.choose_tool([], agent_tools.definitions(), ollama.Stop())
+    tools = agent_tools.definitions({"Pages"})
+    _, calls = ollama.choose_tool([], tools, ollama.Stop())
 
     assert calls == [rotate()]
     sent = fake.requests[0]
     assert sent["options"]["temperature"] == 0 and sent["think"] is False
     assert sent["options"]["num_ctx"] == settings.CONTEXT_SIZE
     offered = {t["function"]["name"] for t in sent["tools"]}
-    assert offered == set(agent_tools.PARAMETERS) | set(agent_tools.OTHERS)
+    assert offered == set(agent_tools.offered({"Pages"})) | set(agent_tools.OTHERS)
 
 
-def test_only_the_page_tools_are_offered():
-    assert set(agent_tools.PARAMETERS) == {
-        name for name, tool in TOOLS.items() if tool.group == "Pages"
-    }
+def test_every_tool_is_described_in_its_own_group():
+    assert set(agent_tools.SPECS) == set(TOOLS) | set(agent_tools.MODELS)
+    assert all(agent_tools.SPECS[n][0] == tool.group for n, tool in TOOLS.items())
+    assert {spec[0] for spec in agent_tools.SPECS.values()} == set(agent_tools.GROUPS)
 
 
 def test_stop_while_the_model_is_thinking(fake):

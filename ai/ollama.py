@@ -5,7 +5,7 @@ import socket
 import threading
 from urllib.parse import urlsplit
 
-from ai import settings
+from ai import budget, settings
 
 
 class OllamaError(Exception):
@@ -178,19 +178,55 @@ def choose_tool(messages, tools, stop):
 
     Returns (text, [(name, arguments)]), or None if stopped.
     """
+    # Ollama silently cuts what does not fit, which would lose instructions
+    size = budget.tokens(json.dumps([messages, tools])) + 400  # and the reply
+    fits = size <= settings.CONTEXT_SIZE
+    context = settings.CONTEXT_SIZE if fits else settings.LARGE_CONTEXT_SIZE
+    message = _whole_reply(messages, {"tools": tools}, context, 400, stop)
+    if message is None:
+        return None
+    try:
+        calls = [
+            (call["function"]["name"], call["function"].get("arguments") or {})
+            for call in message.get("tool_calls") or []
+        ]
+    except (KeyError, TypeError, AttributeError):
+        raise OllamaError("Ollama's answer could not be read.")
+    return message.get("content", ""), calls
+
+
+def fill_form(messages, schema, stop):
+    """Ask for an answer in the shape of a JSON schema. The model has no tools.
+
+    Returns a dictionary, or None if stopped.
+    """
+    message = _whole_reply(
+        messages, {"format": schema}, settings.CONTEXT_SIZE, 500, stop
+    )
+    if message is None:
+        return None
+    try:
+        answer = json.loads(message.get("content", ""))
+    except ValueError:
+        return {}  # nothing is better than something half read
+    return answer if isinstance(answer, dict) else {}
+
+
+def _whole_reply(messages, extra, context, reply_tokens, stop):
+    """One answer, not streamed. None if stopped."""
     model = settings.CHAT_MODEL
     _refuse_cloud(model)
     _check_is_local(model)
     body = {
         "model": model,
         "messages": messages,
-        "tools": tools,
+        **extra,
         "stream": False,
         "think": False,
         "options": {
-            "num_ctx": settings.CONTEXT_SIZE,
-            "num_predict": 400,  # a tool call is short
-            "temperature": 0,  # the same request should pick the same tool
+            "num_ctx": context,
+            "num_predict": reply_tokens,
+            "temperature": 0,  # the same request should get the same answer
         },
     }
     if stop.is_set():
@@ -199,10 +235,6 @@ def choose_tool(messages, tools, stop):
     try:
         connection, response = _request("POST", "/api/chat", body, stop)
         message = json.loads(response.read())["message"]
-        calls = [
-            (call["function"]["name"], call["function"].get("arguments") or {})
-            for call in message.get("tool_calls") or []
-        ]
     except OllamaError:
         if stop.is_set():
             return None
@@ -214,4 +246,4 @@ def choose_tool(messages, tools, stop):
     finally:
         if connection is not None:
             connection.close()
-    return None if stop.is_set() else (message.get("content", ""), calls)
+    return None if stop.is_set() else message

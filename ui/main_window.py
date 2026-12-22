@@ -31,6 +31,7 @@ from tools.base import ToolError
 from tools.metadata import read_metadata
 from tools.registry import TOOLS
 from ui.chat_panel import ChatPanel
+from ui.excel_dialogs import FieldsDialog, read_for_user, review_and_save
 from ui.preview import Preview
 from ui.tool_dialogs import (
     AddImageDialog,
@@ -39,11 +40,13 @@ from ui.tool_dialogs import (
     CompressDialog,
     ExtractDialog,
     ExtractTextDialog,
+    IMAGE_FILTER,
     ImagesToPdfDialog,
     MergeDialog,
     MetadataDialog,
     PageNumbersDialog,
     PdfToImagesDialog,
+    ReportDialog,
     RotateDialog,
     RunOcrDialog,
     SearchableDialog,
@@ -78,6 +81,7 @@ SCAN_TOOLS = {
 
 # How each tool is named on screen, when its own name would read badly
 LABELS = {
+    "compare": "Compare",
     "delete": "Delete pages",
     "reorder": "Reorder",
     "remove_blank": "Remove blank pages",
@@ -207,7 +211,13 @@ class MainWindow(QMainWindow):
         self.extract_action.triggered.connect(
             lambda: self._page_tool("extract", ExtractDialog)
         )
+        self.compare_action = QAction("Compare", self)
+        self.compare_action.setToolTip(
+            "Select two files with Ctrl+click. The upper one is the older."
+        )
+        self.compare_action.triggered.connect(self._compare)
         toolbar.addActions([self.merge_action, self.split_action, self.extract_action])
+        toolbar.addAction(self.compare_action)
         toolbar.addSeparator()
 
         self.delete_action = QAction("Delete pages", self)
@@ -269,6 +279,12 @@ class MainWindow(QMainWindow):
         self.scans_button.setMenu(menu)
         self.scans_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         toolbar.addWidget(self.scans_button)
+        self.excel_action = QAction("To Excel", self)
+        self.excel_action.setToolTip(
+            "Read invoices and add them to a sheet. Ctrl+click to select several."
+        )
+        self.excel_action.triggered.connect(self._to_excel)
+        toolbar.addAction(self.excel_action)
         toolbar.addSeparator()
 
         self.save_action = QAction("Save as", self)
@@ -356,9 +372,59 @@ class MainWindow(QMainWindow):
         items = map(self.file_list.item, range(self.file_list.count()))
         return [(i.data(Qt.ItemDataRole.UserRole), i.text()) for i in items]
 
+    def _to_excel(self):
+        self.chat_action.setChecked(True)  # progress and Stop are in the chat
+        self.chat_panel.to_excel(self._chat_files())
+
     def _confirm_step(self, kind, file_id, pages):
-        """Ask before the chat removes pages. Return the pages, or None."""
+        """What the chat needs from the user: a yes, or files. None means no."""
+        if kind == "excel_fields":  # "pages" carries what these screens need
+            dialog = FieldsDialog(self, pages)
+            return dialog.fields() if dialog.exec() else None
+        if kind == "excel_review":
+            return review_and_save(self, *pages)
+        if kind == "excel_read":
+            return read_for_user(self)
+        if kind == "ocr_all":
+            listed = "\n".join(pages[:15]) + ("\n..." if len(pages) > 15 else "")
+            answer = QMessageBox.question(
+                self,
+                "Run OCR?",
+                f"These are scans with no text to read:\n\n{listed}\n\n"
+                "Run OCR on them first?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            return True if answer == QMessageBox.StandardButton.Yes else None
+        if kind == "image":
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Choose a picture", "", IMAGE_FILTER
+            )
+            return [path] if path else None
+        if kind == "images":
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Choose pictures", "", IMAGE_FILTER
+            )
+            return paths or None
+        if kind == "text":
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Choose a text file", "", "Text files (*.txt);;All files (*)"
+            )
+            return [path] if path else None
+
         path = self.files.path(file_id)
+        if kind == "ocr":
+            listed = ", ".join(map(str, pages[:30])) + ("..." if len(pages) > 30 else "")
+            word = "Page" if len(pages) == 1 else "Pages"
+            answer = QMessageBox.question(
+                self,
+                "Run OCR?",
+                f"{word} {listed} of {path.name} are scans with no text to read.\n\n"
+                "Run OCR first? It makes a searchable copy.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            return pages if answer == QMessageBox.StandardButton.Yes else None
         if kind == "delete":
             listed = ", ".join(map(str, pages[:30])) + ("..." if len(pages) > 30 else "")
             word = "page" if len(pages) == 1 else "pages"
@@ -491,6 +557,7 @@ class MainWindow(QMainWindow):
         answering = self.chat_panel.worker is not None
         self.remove_action.setEnabled(idle and count > 0 and not answering)
         self.merge_action.setEnabled(idle and count >= 2)
+        self.compare_action.setEnabled(idle and count == 2)
         for action in (
             self.split_action,
             self.extract_action,
@@ -502,6 +569,7 @@ class MainWindow(QMainWindow):
         self.edit_button.setEnabled(idle and count == 1)
         self.convert_button.setEnabled(idle)
         self.scans_button.setEnabled(idle)
+        self.excel_action.setEnabled(idle and count > 0 and not answering)
         for action in self.from_pdf_actions + self.scan_actions:
             action.setEnabled(idle and count == 1)
 
@@ -522,6 +590,11 @@ class MainWindow(QMainWindow):
         dialog = MergeDialog(self, files)
         if dialog.exec():
             self._run_tool("merge", dialog.arguments())
+
+    def _compare(self):
+        items = sorted(self.file_list.selectedItems(), key=self.file_list.row)
+        old, new = [self.files.add(i.data(Qt.ItemDataRole.UserRole)) for i in items]
+        self._run_tool("compare", {"file_id": old, "other_id": new})
 
     def _page_tool(self, name, dialog_class):
         item = self._shown_item()
@@ -640,6 +713,8 @@ class MainWindow(QMainWindow):
         runner = ToolRunner(TOOLS[name], self.files, arguments, self)
         if name == "detect_scans":
             runner.succeeded.connect(lambda found: self._show_note(label, found.note))
+        elif name == "compare":
+            runner.succeeded.connect(lambda found: self._show_report(label, found.note))
         elif name in FROM_PDF or name == "run_ocr":  # these files are not opened
             folder = arguments["folder"]
             runner.succeeded.connect(lambda ids: self._files_saved(label, folder, ids))
@@ -685,6 +760,11 @@ class MainWindow(QMainWindow):
         self._finish_runner()
         self.statusBar().showMessage(f"{label} finished")
         QMessageBox.information(self, label, note)
+
+    def _show_report(self, label, report):
+        self._finish_runner()
+        self.statusBar().showMessage(f"{label} finished")
+        ReportDialog(self, label, report).exec()
 
     def _finish_runner(self):
         self.progress.hide()
