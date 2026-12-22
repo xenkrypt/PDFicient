@@ -23,6 +23,11 @@ class FileStore:
         self._paths[file_id] = path
         return file_id
 
+    def knows(self, path):
+        """True if this file already has an ID."""
+        path = os.path.normcase(Path(path).resolve())
+        return any(os.path.normcase(known) == path for known in self._paths.values())
+
     def path(self, file_id):
         """Return the path for an ID. Raises KeyError for an unknown ID."""
         return self._paths[file_id]

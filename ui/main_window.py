@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QItemSelectionModel, QSettings, Qt
@@ -19,8 +20,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.file_store import FileStore, default_output_folder
 from core.pdf_file import PdfError, open_pdf
+from tools.registry import TOOLS
 from ui.preview import Preview
+from ui.tool_dialogs import ExtractDialog, MergeDialog, SplitDialog
+from ui.tool_runner import ToolRunner
 
 # Colours for each theme: window, panel, text, muted text, border, highlight, behind pages
 THEMES = {
@@ -69,12 +74,15 @@ def apply_theme(name):
         QWidget#sidebar {{ background: {panel}; }}
         QWidget#previewBar {{ border-bottom: 1px solid {border}; }}
         QPdfView {{ border: none; }}
+        QStatusBar {{ border-top: 1px solid {border}; color: {muted}; }}
     """)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, output_folder=None):
         super().__init__()
+        self.files = FileStore(output_folder or default_output_folder())
+        self.runner = None  # the tool that is running, if any
         self.setWindowTitle("PDFicient")
         self.resize(1000, 680)
 
@@ -85,6 +93,7 @@ class MainWindow(QMainWindow):
 
         self._build_toolbar()
         self._build_body()
+        self.statusBar()
         self._apply_theme()
         self._show_selected()
 
@@ -94,16 +103,34 @@ class MainWindow(QMainWindow):
         toolbar.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         self.addToolBar(toolbar)
 
-        add = QAction("Add PDF", self)
-        add.setShortcut(QKeySequence.StandardKey.Open)
-        add.triggered.connect(self._choose_files)
-        toolbar.addAction(add)
+        self.add_action = QAction("Add PDF", self)
+        self.add_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.add_action.triggered.connect(self._choose_files)
+        toolbar.addAction(self.add_action)
 
         self.remove_action = QAction("Remove", self)
         self.remove_action.setShortcut(QKeySequence.StandardKey.Delete)
         self.remove_action.setToolTip("Remove from the list. The file stays on disk.")
         self.remove_action.triggered.connect(self._remove_selected)
         toolbar.addAction(self.remove_action)
+        toolbar.addSeparator()
+
+        self.merge_action = QAction("Merge", self)
+        self.merge_action.setToolTip("Select two or more files with Ctrl+click.")
+        self.merge_action.triggered.connect(self._merge)
+        self.split_action = QAction("Split", self)
+        self.split_action.triggered.connect(lambda: self._page_tool("split", SplitDialog))
+        self.extract_action = QAction("Extract", self)
+        self.extract_action.triggered.connect(
+            lambda: self._page_tool("extract", ExtractDialog)
+        )
+        toolbar.addActions([self.merge_action, self.split_action, self.extract_action])
+        toolbar.addSeparator()
+
+        self.save_action = QAction("Save as", self)
+        self.save_action.setShortcut(QKeySequence("Ctrl+S"))
+        self.save_action.triggered.connect(self._save_as)
+        toolbar.addAction(self.save_action)
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -170,6 +197,7 @@ class MainWindow(QMainWindow):
                     errors.append(f"{path.name}: {error}")
                     continue
                 item = QListWidgetItem(path.name)
+                self.files.add(path)
                 item.setData(Qt.ItemDataRole.UserRole, str(path))
                 item.setToolTip(str(path))
                 self.file_list.addItem(item)
@@ -195,12 +223,111 @@ class MainWindow(QMainWindow):
         self._show_selected()
 
     def _show_selected(self):
-        selected = self.file_list.selectedItems()
-        self.remove_action.setEnabled(bool(selected))
-        if not selected:
+        self._update_actions()
+        item = self._shown_item()
+        if item is None:
             self.preview.clear()
+        else:
+            self.preview.show_file(item.data(Qt.ItemDataRole.UserRole))
+
+    def _shown_item(self):
+        """The selected file that the preview shows."""
+        selected = self.file_list.selectedItems()
+        if not selected:
+            return None
+        current = self.file_list.currentItem()
+        return current if current in selected else selected[0]
+
+    def _update_actions(self):
+        count = len(self.file_list.selectedItems())
+        idle = self.runner is None
+        self.add_action.setEnabled(idle)
+        self.remove_action.setEnabled(idle and count > 0)
+        self.merge_action.setEnabled(idle and count >= 2)
+        for action in (self.split_action, self.extract_action, self.save_action):
+            action.setEnabled(idle and count == 1)
+
+    def _merge(self):
+        items = sorted(self.file_list.selectedItems(), key=self.file_list.row)
+        files = [
+            (self.files.add(item.data(Qt.ItemDataRole.UserRole)), item.text())
+            for item in items
+        ]
+        dialog = MergeDialog(self, files)
+        if dialog.exec():
+            self._run_tool("merge", dialog.arguments())
+
+    def _page_tool(self, name, dialog_class):
+        item = self._shown_item()
+        path = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            document = open_pdf(path)
+        except PdfError as error:
+            QMessageBox.warning(self, "Cannot open", f"{item.text()}: {error}")
             return
-        item = self.file_list.currentItem()
-        if item not in selected:
-            item = selected[0]
-        self.preview.show_file(item.data(Qt.ItemDataRole.UserRole))
+        pages = document.pageCount()
+        document.close()
+        dialog = dialog_class(self, self.files.add(path), item.text(), pages)
+        if dialog.exec():
+            self._run_tool(name, dialog.arguments())
+
+    def _run_tool(self, name, arguments):
+        label = name.capitalize()
+        self.runner = ToolRunner(TOOLS[name], self.files, arguments, self)
+        self.runner.succeeded.connect(lambda ids: self._tool_done(label, ids))
+        self.runner.failed.connect(lambda message: self._tool_failed(label, message))
+        self._update_actions()
+        self.statusBar().showMessage(f"Running {label}...")
+        self.runner.start()
+
+    def _finish_runner(self):
+        self.runner.wait()
+        self.runner.deleteLater()
+        self.runner = None
+        self._update_actions()
+
+    def _tool_done(self, label, file_ids):
+        self._finish_runner()
+        paths = [self.files.path(file_id) for file_id in file_ids]
+        self.add_files(paths)
+        first = self._find(paths[0])  # show the first new file
+        if first is not None:
+            self.file_list.setCurrentItem(
+                first, QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
+        names = paths[0].name if len(paths) == 1 else f"{len(paths)} files"
+        self.statusBar().showMessage(f"{label} made {names}")
+
+    def _tool_failed(self, label, message):
+        self._finish_runner()
+        self.statusBar().showMessage(f"{label} did not finish")
+        QMessageBox.warning(self, label, message)
+
+    def _save_as(self):
+        source = Path(self._shown_item().data(Qt.ItemDataRole.UserRole))
+        target, _ = QFileDialog.getSaveFileName(
+            self, "Save as", str(Path.home() / source.name), "PDF files (*.pdf)"
+        )
+        if target:
+            self.save_copy(source, Path(target))
+
+    def save_copy(self, source, target):
+        if target.suffix.lower() != ".pdf":
+            target = target.with_name(target.name + ".pdf")
+        # Files the app has opened or made are never written over
+        if self.files.knows(target):
+            QMessageBox.warning(
+                self, "Save as", "That file is in use here. Choose another name."
+            )
+            return
+        try:
+            shutil.copyfile(source, target)
+        except OSError as error:
+            QMessageBox.warning(self, "Save as", f"Could not save: {error.strerror}.")
+            return
+        self.statusBar().showMessage(f"Saved {target.name}")
+
+    def closeEvent(self, event):
+        if self.runner is not None:
+            self.runner.wait()  # let the tool finish writing its file
+        super().closeEvent(event)
