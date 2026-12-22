@@ -20,19 +20,21 @@ from PySide6.QtWidgets import (
 )
 
 from core.pdf_file import PdfError, open_pdf
+from ui.preview import Preview
 
-# Colours for each theme: window, panel, text, muted text, border, highlight
+# Colours for each theme: window, panel, text, muted text, border, highlight, behind pages
 THEMES = {
-    "dark": ("#1e1f22", "#26282c", "#e3e4e6", "#8b8e94", "#35373c", "#3d6fb4"),
-    "light": ("#f5f5f6", "#ffffff", "#1f2023", "#6b6e74", "#dcdde0", "#2f6fc4"),
+    "dark": ("#1e1f22", "#26282c", "#e3e4e6", "#8b8e94", "#35373c", "#3d6fb4", "#141517"),
+    "light": ("#f5f5f6", "#ffffff", "#1f2023", "#6b6e74", "#dcdde0", "#2f6fc4", "#e4e5e8"),
 }
 
 
 def apply_theme(name):
-    window, panel, text, muted, border, highlight = THEMES[name]
+    window, panel, text, muted, border, highlight, behind_page = THEMES[name]
     palette = QPalette()
     roles = {
         QPalette.ColorRole.Window: window,
+        QPalette.ColorRole.Dark: behind_page,
         QPalette.ColorRole.Base: panel,
         QPalette.ColorRole.AlternateBase: window,
         QPalette.ColorRole.Button: panel,
@@ -65,6 +67,8 @@ def apply_theme(name):
         QSplitter::handle {{ background: {border}; width: 1px; }}
         QLabel#heading {{ color: {muted}; padding: 10px 14px 4px 14px; }}
         QWidget#sidebar {{ background: {panel}; }}
+        QWidget#previewBar {{ border-bottom: 1px solid {border}; }}
+        QPdfView {{ border: none; }}
     """)
 
 
@@ -128,14 +132,11 @@ class MainWindow(QMainWindow):
         self.file_list.itemSelectionChanged.connect(self._show_selected)
         layout.addWidget(self.file_list)
 
-        self.info = QLabel()
-        self.info.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.info.setWordWrap(True)
-        self.info.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview = Preview()
 
         splitter = QSplitter()
         splitter.addWidget(sidebar)
-        splitter.addWidget(self.info)
+        splitter.addWidget(self.preview)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([240, 760])
         splitter.setChildrenCollapsible(False)
@@ -164,12 +165,12 @@ class MainWindow(QMainWindow):
             item = self._find(path)
             if item is None:
                 try:
-                    pages = open_pdf(path).pageCount()
+                    open_pdf(path).close()  # only checks that it opens
                 except PdfError as error:
                     errors.append(f"{path.name}: {error}")
                     continue
                 item = QListWidgetItem(path.name)
-                item.setData(Qt.ItemDataRole.UserRole, (str(path), pages))
+                item.setData(Qt.ItemDataRole.UserRole, str(path))
                 item.setToolTip(str(path))
                 self.file_list.addItem(item)
             self.file_list.setCurrentItem(item)
@@ -179,7 +180,7 @@ class MainWindow(QMainWindow):
     def _find(self, path):
         for row in range(self.file_list.count()):
             item = self.file_list.item(row)
-            stored, _ = item.data(Qt.ItemDataRole.UserRole)
+            stored = item.data(Qt.ItemDataRole.UserRole)
             if os.path.normcase(stored) == os.path.normcase(path):
                 return item
         return None
@@ -194,11 +195,9 @@ class MainWindow(QMainWindow):
         selected = self.file_list.selectedItems()
         self.remove_action.setEnabled(bool(selected))
         if not selected:
-            self.info.setText("Add a PDF to get started.")
+            self.preview.clear()
             return
         item = self.file_list.currentItem()
         if item not in selected:
             item = selected[0]
-        _, pages = item.data(Qt.ItemDataRole.UserRole)
-        word = "page" if pages == 1 else "pages"
-        self.info.setText(f"{item.text()}\n{pages} {word}")
+        self.preview.show_file(item.data(Qt.ItemDataRole.UserRole))
