@@ -181,6 +181,11 @@ class Preview(QWidget):
     def _step_page(self, step):
         self.page_box.setValue(self.page_box.value() + step)
 
+    def go_to(self, number):
+        """Jump to a page, staying inside the document."""
+        if self.document is not None:
+            self._show_page(min(max(number, 1), self.document.pageCount()))
+
     def _show_page(self, number):
         # A thumbnail was clicked
         self.page_box.blockSignals(True)

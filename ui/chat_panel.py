@@ -1,7 +1,8 @@
-"""The panel for chatting with the local model and summarizing PDFs."""
+"""The panel for chatting, summarizing PDFs and asking about them."""
 from PySide6.QtCore import QEvent, Qt, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QInputDialog,
@@ -10,33 +11,40 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from ai import chat, ollama, summarize
+from ai import ask, chat, ollama, summarize
 from ai.history import History, HistoryError, new_chat
+from ai.index import Index
 from ui.ai_worker import AiWorker
 
 NAMES = {"user": "You", "assistant": "Assistant"}
 
 
 class ChatPanel(QWidget):
-    finished = Signal()  # a reply has ended, however it ended
+    busy_changed = Signal()  # a reply has started or ended
+    source_clicked = Signal(str, int)  # path and page number
 
-    def __init__(self, current_file, history=None):
-        """current_file() gives (path, name) of the selected PDF, or None."""
+    def __init__(self, selected_files, history=None, index=None):
+        """selected_files() gives [(path, name)] of the PDFs selected now."""
         super().__init__()
         self.setObjectName("chatPanel")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.current_file = current_file
+        self.selected_files = selected_files
         self.history = history or History()
+        self.index = index or Index()
         self.chat = new_chat()
         self.worker = None
         self.stopper = None
         self.checker = None
         self.answer = ""
         self.ready = False  # Ollama is running and the chat model is there
+        self.can_ask = False  # the embedding model is there too
+        self.links = []  # the sources behind each link in the transcript
+        self.result = None  # what the running question found
         self._build()
         self._fill_chats()
         self._show_chat()
@@ -67,8 +75,11 @@ class ChatPanel(QWidget):
         layout.addWidget(self.check_button)
 
         # Plain text: nothing a model writes can load pictures or run links
-        self.transcript = QPlainTextEdit()
-        self.transcript.setReadOnly(True)
+        # Model text is only ever inserted as plain text, so the only links
+        # are the sources the app adds itself
+        self.transcript = QTextBrowser()
+        self.transcript.setOpenLinks(False)
+        self.transcript.anchorClicked.connect(self._open_link)
         layout.addWidget(self.transcript, 1)
 
         self.status = QLabel()
@@ -83,6 +94,10 @@ class ChatPanel(QWidget):
         self.summarize_button = self._button("Summarize PDF", self._summarize)
         row.addWidget(self.summarize_button)
         layout.addLayout(row)
+
+        self.ask_box = QCheckBox("Answer from the selected PDFs")
+        self.ask_box.setToolTip("Ctrl+click in the file list to choose several.")
+        layout.addWidget(self.ask_box)
 
         self.input = QPlainTextEdit()
         self.input.setPlaceholderText("Ask something. Shift+Enter for a new line.")
@@ -135,13 +150,14 @@ class ChatPanel(QWidget):
     def _checked(self, missing):
         missing = missing.split("\n") if missing else []
         self.ready = ollama.settings.CHAT_MODEL not in missing
+        self.can_ask = self.ready and ollama.settings.EMBED_MODEL not in missing
         self.setup.setText(ollama.install_help(missing) if missing else "")
         self.setup.setVisible(bool(missing))
         self.check_button.setVisible(bool(missing))
         self._update_buttons()
 
     def _check_failed(self, message):
-        self.ready = False
+        self.ready = self.can_ask = False
         self.setup.setText(
             f"{message}\n\nIf Ollama is not installed, get it from "
             "https://ollama.com/download\nAll other tools work without it."
@@ -221,28 +237,50 @@ class ChatPanel(QWidget):
     # Talking
 
     def _show_chat(self):
-        self.transcript.setPlainText(
-            "".join(
-                f"{NAMES.get(m['role'], m['role'])}\n{m['content']}\n\n"
-                for m in self.chat["messages"]
-            )
-        )
+        self.transcript.clear()
+        self.links = []
+        for message in self.chat["messages"]:
+            name = NAMES.get(message["role"], message["role"])
+            self._add(f"{name}\n{message['content']}\n")
+            if message.get("sources"):
+                self._add_sources(message["sources"])
+            self._add("\n")
         self.transcript.moveCursor(QTextCursor.MoveOperation.End)
         self._update_buttons()
 
-    def _add(self, text):
+    def _add_sources(self, sources):
+        self._add("Sources:\n")
+        for source in sources:
+            link = QTextCharFormat()
+            link.setAnchor(True)
+            link.setAnchorHref(str(len(self.links)))
+            link.setFontUnderline(True)
+            link.setForeground(self.palette().highlight())
+            self.links.append(source)
+            self._add(f"{source['name']}, page {source['page']}", link)
+            self._add("\n")
+
+    def _open_link(self, url):
+        source = self.links[int(url.toString())]
+        self.source_clicked.emit(source["path"], source["page"])
+
+    def _add(self, text, style=None):
         # Only follow new text if the user has not scrolled up to read
         bar = self.transcript.verticalScrollBar()
         at_end = bar.value() >= bar.maximum() - 4
         cursor = QTextCursor(self.transcript.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(text)
+        # Without a style of its own, text must not continue a link
+        cursor.insertText(text, style or QTextCharFormat())
         if at_end:
             bar.setValue(bar.maximum())
 
     def _send(self):
         text = self.input.toPlainText().strip()
         if not text or not self.ready or self.worker is not None:
+            return
+        if self.ask_box.isChecked():
+            self._ask(text)
             return
         self.input.clear()
         history = [*self.chat["messages"], {"role": "user", "content": text}]
@@ -253,12 +291,35 @@ class ChatPanel(QWidget):
 
         self._start(text, work)
 
+    def _ask(self, question):
+        files = self.selected_files()
+        if not files:
+            self.status.setText("Select one or more PDFs in the file list first.")
+            return
+        if not self.can_ask:
+            self.status.setText(
+                f"Asking needs {ollama.settings.EMBED_MODEL}. See the note above."
+            )
+            return
+        self.input.clear()
+        result = ask.Answer()
+
+        def work(worker, stop):
+            for piece in ask.ask(
+                question, files, self.index, stop, result,
+                progress=worker.status.emit,
+            ):
+                worker.chunk.emit(piece)
+
+        self.result = result
+        self._start(question, work)
+
     def _summarize(self):
-        file = self.current_file()
-        if file is None:
+        files = self.selected_files()
+        if len(files) != 1:
             self.status.setText("Select one PDF in the file list first.")
             return
-        path, name = file
+        [(path, name)] = files
         choice = self.pages.text()
         which = "" if choice.strip().lower() == "all" else f", pages {choice}"
 
@@ -292,6 +353,7 @@ class ChatPanel(QWidget):
         self.worker.finished.connect(self._done)
         self.status.setText("Thinking...")
         self._update_buttons()
+        self.busy_changed.emit()
         self.worker.start()
 
     def _got_chunk(self, text):
@@ -313,13 +375,17 @@ class ChatPanel(QWidget):
         answer = self.answer.strip()
         if stopped:
             answer = f"{answer}\n[stopped]".strip()
-        self.chat["messages"].append({"role": "assistant", "content": answer})
+        message = {"role": "assistant", "content": answer}
+        if self.result is not None and self.result.sources:
+            message["sources"] = self.result.sources
+        self.result = None
+        self.chat["messages"].append(message)
         self.worker.deleteLater()
         self.worker = None
         self.status.clear()
         self._save()
         self._show_chat()
-        self.finished.emit()
+        self.busy_changed.emit()
 
     def shut_down(self):
         """Stop the reply and save it before the window closes."""
@@ -330,6 +396,14 @@ class ChatPanel(QWidget):
             self._done()
         if self.checker is not None:
             self.checker.wait()
+        self.index.close()
+
+    def forget(self, path):
+        """Delete the index of a file that was removed from the app."""
+        try:
+            self.index.remove(path)
+        except Exception as error:  # the file list must still work
+            self.status.setText(f"The index could not be deleted: {error}")
 
     def _update_buttons(self):
         idle = self.worker is None

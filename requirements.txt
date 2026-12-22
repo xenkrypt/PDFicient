@@ -1,4 +1,5 @@
 PySide6==6.12.1
 pypdf[crypto]==7.4.2
 pydantic==2.14.4
+qdrant-client==1.21.0
 pytest==9.2.0

@@ -7,3 +7,7 @@ EMBED_MODEL = "nomic-embed-text"
 
 CONTEXT_SIZE = 4096  # tokens the model can see at once; suits 8 GB of RAM
 REPLY_TOKENS = 1024  # room kept for the answer
+
+CHUNK_TOKENS = 300  # size of one searchable piece of a PDF
+OVERLAP_TOKENS = 50  # repeated between pieces, so a sentence is not lost
+TOP_CHUNKS = 4  # the most pieces given to the model for one question

@@ -20,6 +20,17 @@ def new_chat():
     return {"id": uuid.uuid4().hex, "title": "New chat", "messages": []}
 
 
+def _message(saved):
+    """One message, keeping only what the app wrote. Raises if it is wrong."""
+    message = {"role": str(saved["role"]), "content": str(saved["content"])}
+    if saved.get("sources"):
+        message["sources"] = [
+            {"path": str(s["path"]), "name": str(s["name"]), "page": int(s["page"])}
+            for s in saved["sources"]
+        ]
+    return message
+
+
 class History:
     def __init__(self, folder=None):
         self.folder = Path(folder or default_folder())
@@ -44,10 +55,7 @@ class History:
     def load(self, chat_id):
         try:
             chat = json.loads(self._path(chat_id).read_text("utf-8"))
-            messages = [
-                {"role": str(m["role"]), "content": str(m["content"])}
-                for m in chat["messages"]
-            ]
+            messages = [_message(m) for m in chat["messages"]]
             return {
                 "id": chat_id,
                 "title": str(chat["title"]),

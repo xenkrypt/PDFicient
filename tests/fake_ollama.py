@@ -1,7 +1,18 @@
 """A pretend Ollama on a free local port, so tests need no real model."""
 import json
+import re
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def fake_vector(text):
+    """Texts that share words get vectors that point the same way."""
+    vector = [0.0] * 128
+    for word in re.findall(r"[a-z]{3,}", text.lower()):
+        vector[zlib.crc32(word.encode()) % 127] += 1
+    vector[127] = 0.01  # never all zeros
+    return vector
 
 
 class FakeOllama:
@@ -32,6 +43,9 @@ class FakeOllama:
                 body = json.loads(self.rfile.read(length))
                 if self.path == "/api/show":
                     return self.send(fake.details)
+                if self.path == "/api/embed":
+                    vectors = [fake_vector(text) for text in body["input"]]
+                    return self.send({"embeddings": vectors})
                 fake.requests.append(body)
                 fake.stall.wait(20)
                 try:

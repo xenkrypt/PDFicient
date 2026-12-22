@@ -152,3 +152,22 @@ def chat(messages, stop, reply_tokens=None):
             raise
     finally:
         connection.close()
+
+
+def embed(texts, stop=None):
+    """Return one vector for each text."""
+    model = settings.EMBED_MODEL
+    _refuse_cloud(model)
+    _check_is_local(model)
+    connection, response = _request(
+        "POST", "/api/embed", {"model": model, "input": texts}, stop
+    )
+    try:
+        vectors = json.loads(response.read())["embeddings"]
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        raise OllamaError("Ollama could not index the text.")
+    finally:
+        connection.close()
+    if len(vectors) != len(texts):
+        raise OllamaError("Ollama could not index the text.")
+    return vectors

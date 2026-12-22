@@ -2,7 +2,7 @@ import os
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QSettings, Qt
+from PySide6.QtCore import QItemSelectionModel, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -149,11 +149,12 @@ def apply_theme(name):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, output_folder=None, chat_history=None):
+    def __init__(self, output_folder=None, chat_history=None, index=None):
         super().__init__()
         self.files = FileStore(output_folder or default_output_folder())
         self.runner = None  # the tool that is running, if any
         self.chat_history = chat_history
+        self.index = index
         self.setWindowTitle("PDFicient")
         self.resize(1100, 680)
 
@@ -320,7 +321,9 @@ class MainWindow(QMainWindow):
 
         self.preview = Preview()
 
-        self.chat_panel = ChatPanel(self._chat_file, self.chat_history)
+        self.chat_panel = ChatPanel(self._chat_files, self.chat_history, self.index)
+        self.chat_panel.busy_changed.connect(self._update_actions)
+        self.chat_panel.source_clicked.connect(self.open_source)
         self.chat_panel.setMinimumWidth(300)
         self.chat_panel.hide()
 
@@ -340,12 +343,31 @@ class MainWindow(QMainWindow):
         if shown:
             self.chat_panel.check_setup()
 
-    def _chat_file(self):
-        """The one selected PDF, for the chat panel to summarize."""
-        if len(self.file_list.selectedItems()) != 1:
-            return None
-        item = self._shown_item()
-        return item.data(Qt.ItemDataRole.UserRole), item.text()
+    def _chat_files(self):
+        """The selected PDFs, for the chat panel."""
+        items = sorted(self.file_list.selectedItems(), key=self.file_list.row)
+        return [(i.data(Qt.ItemDataRole.UserRole), i.text()) for i in items]
+
+    def open_source(self, path, page):
+        """Show the page an answer came from."""
+        item = self._find(Path(path))
+        if item is None:
+            self.add_files([path])  # it was removed, or the app was restarted
+            item = self._find(Path(path))
+            if item is None:
+                return
+        elif item.isSelected():
+            # Keep the other files selected, so the next question uses them too
+            self.file_list.setCurrentItem(
+                item, QItemSelectionModel.SelectionFlag.NoUpdate
+            )
+            self._show_selected()
+        else:
+            self.file_list.setCurrentItem(
+                item, QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
+        # The preview needs a moment to lay a new file out before jumping
+        QTimer.singleShot(0, lambda: self.preview.go_to(page))
 
     def _apply_theme(self):
         apply_theme(self.theme)
@@ -396,9 +418,13 @@ class MainWindow(QMainWindow):
 
     def _remove_selected(self):
         # Only takes the entry off the list. The file on disk is not touched.
+        removed = []
         for item in self.file_list.selectedItems():
+            removed.append(item.data(Qt.ItemDataRole.UserRole))
             self.file_list.takeItem(self.file_list.row(item))
         self._show_selected()
+        for path in removed:
+            self.chat_panel.forget(path)
 
     def _show_selected(self):
         self._update_actions()
@@ -420,7 +446,9 @@ class MainWindow(QMainWindow):
         count = len(self.file_list.selectedItems())
         idle = self.runner is None
         self.add_action.setEnabled(idle)
-        self.remove_action.setEnabled(idle and count > 0)
+        # Not while a question may be reading or indexing the file
+        answering = self.chat_panel.worker is not None
+        self.remove_action.setEnabled(idle and count > 0 and not answering)
         self.merge_action.setEnabled(idle and count >= 2)
         for action in (
             self.split_action,
