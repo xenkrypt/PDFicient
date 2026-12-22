@@ -6,7 +6,7 @@ from tools.remove_blank import find_blank_pages
 
 
 class ToolRunner(QThread):
-    succeeded = Signal(list)  # new file IDs
+    succeeded = Signal(object)  # new file IDs, with a note for some tools
     failed = Signal(str)  # message for the user
 
     def __init__(self, tool, store, arguments, parent=None):

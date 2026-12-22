@@ -29,3 +29,11 @@ def parse_ranges(text, page_count):
     if not groups:
         raise ValueError("Enter at least one page number.")
     return groups
+
+
+def parse_pages(text, page_count):
+    """Return page numbers in order, without repeats, for "all" or "1,3,5-8"."""
+    if text.strip().lower() == "all":
+        return list(range(1, page_count + 1))
+    groups = parse_ranges(text, page_count)
+    return sorted({number for group in groups for number in group})

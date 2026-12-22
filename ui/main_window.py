@@ -12,32 +12,68 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QSizePolicy,
     QSplitter,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from core.file_store import FileStore, default_output_folder
 from core.pdf_file import PdfError, open_pdf
+from tools.base import ToolError
+from tools.metadata import read_metadata
 from tools.registry import TOOLS
 from ui.preview import Preview
 from ui.tool_dialogs import (
+    AddImageDialog,
+    AddTextDialog,
     BlankPagesDialog,
+    CompressDialog,
     ExtractDialog,
+    ExtractTextDialog,
+    ImagesToPdfDialog,
     MergeDialog,
+    MetadataDialog,
+    PageNumbersDialog,
+    PdfToImagesDialog,
     RotateDialog,
     SplitDialog,
+    TextToPdfDialog,
+    WatermarkDialog,
 )
 from ui.tool_runner import BlankFinder, ToolRunner
+
+# The Edit menu, in order
+EDIT_TOOLS = {
+    "watermark": WatermarkDialog,
+    "page_numbers": PageNumbersDialog,
+    "add_text": AddTextDialog,
+    "add_image": AddImageDialog,
+    "metadata": MetadataDialog,
+    "compress": CompressDialog,
+}
+
+# The Convert menu. These work on the selected PDF:
+FROM_PDF = {"pdf_to_images": PdfToImagesDialog, "extract_text": ExtractTextDialog}
+# and these make a new PDF from other files
+TO_PDF = {"images_to_pdf": ImagesToPdfDialog, "text_to_pdf": TextToPdfDialog}
 
 # How each tool is named on screen, when its own name would read badly
 LABELS = {
     "delete": "Delete pages",
     "reorder": "Reorder",
     "remove_blank": "Remove blank pages",
+    "page_numbers": "Page numbers",
+    "add_text": "Add text",
+    "add_image": "Add image",
+    "pdf_to_images": "PDF to images",
+    "images_to_pdf": "Images to PDF",
+    "text_to_pdf": "Text to PDF",
+    "extract_text": "Extract text",
 }
 
 # Colours for each theme: window, panel, text, muted text, border, highlight, behind pages
@@ -78,6 +114,7 @@ def apply_theme(name):
         QToolButton {{ padding: 6px 12px; border: none; border-radius: 4px; }}
         QToolButton:hover {{ background: {border}; }}
         QToolButton:disabled {{ color: {muted}; }}
+        QToolButton::menu-indicator {{ image: none; }}
         QListWidget#thumbnails::item {{ padding: 4px; }}
         QListWidget {{ background: {panel}; border: none;
                        border-right: 1px solid {border}; padding: 6px; outline: 0; }}
@@ -155,6 +192,39 @@ class MainWindow(QMainWindow):
         self.blank_action.setToolTip("Find blank pages and choose which to remove.")
         self.blank_action.triggered.connect(self._find_blanks)
         toolbar.addActions([self.delete_action, self.rotate_action, self.blank_action])
+        toolbar.addSeparator()
+
+        menu = QMenu(self)
+        for name, dialog_class in EDIT_TOOLS.items():
+            action = menu.addAction(LABELS.get(name, name.capitalize()))
+            action.triggered.connect(
+                lambda _=False, n=name, d=dialog_class: self._edit_tool(n, d)
+            )
+        self.edit_button = QToolButton()
+        self.edit_button.setText("Edit ▾")
+        self.edit_button.setMenu(menu)
+        self.edit_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        toolbar.addWidget(self.edit_button)
+
+        menu = QMenu(self)
+        self.from_pdf_actions = []
+        for name, dialog_class in FROM_PDF.items():
+            action = menu.addAction(LABELS[name])
+            action.triggered.connect(
+                lambda _=False, n=name, d=dialog_class: self._page_tool(n, d)
+            )
+            self.from_pdf_actions.append(action)
+        menu.addSeparator()
+        for name, dialog_class in TO_PDF.items():
+            action = menu.addAction(LABELS[name])
+            action.triggered.connect(
+                lambda _=False, n=name, d=dialog_class: self._to_pdf_tool(n, d)
+            )
+        self.convert_button = QToolButton()
+        self.convert_button.setText("Convert ▾")
+        self.convert_button.setMenu(menu)
+        self.convert_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        toolbar.addWidget(self.convert_button)
         toolbar.addSeparator()
 
         self.save_action = QAction("Save as", self)
@@ -282,6 +352,11 @@ class MainWindow(QMainWindow):
         ):
             action.setEnabled(idle and count == 1)
 
+        self.edit_button.setEnabled(idle and count == 1)
+        self.convert_button.setEnabled(idle)
+        for action in self.from_pdf_actions:
+            action.setEnabled(idle and count == 1)
+
         # While a new order is unsaved, page numbers would be confusing
         thumbnails = self.preview.thumbnails
         chosen = bool(thumbnails.selectedItems()) and not thumbnails.is_reordered()
@@ -311,6 +386,30 @@ class MainWindow(QMainWindow):
         pages = document.pageCount()
         document.close()
         dialog = dialog_class(self, self.files.add(path), item.text(), pages)
+        if dialog.exec():
+            self._run_tool(name, dialog.arguments())
+
+    def _edit_tool(self, name, dialog_class):
+        item = self._shown_item()
+        path = item.data(Qt.ItemDataRole.UserRole)
+        file_id = self.files.add(path)
+        try:
+            document = open_pdf(path)
+            pages = document.pageCount()
+            document.close()
+            # The metadata form starts with the current values
+            extra = self.files.add
+            if name == "metadata":
+                extra = read_metadata(self.files, file_id)
+        except (PdfError, ToolError) as error:
+            QMessageBox.warning(self, "Cannot open", f"{item.text()}: {error}")
+            return
+        dialog = dialog_class(self, file_id, item.text(), pages, extra)
+        if dialog.exec():
+            self._run_tool(name, dialog.arguments())
+
+    def _to_pdf_tool(self, name, dialog_class):
+        dialog = dialog_class(self, self.files.add)
         if dialog.exec():
             self._run_tool(name, dialog.arguments())
 
@@ -359,7 +458,14 @@ class MainWindow(QMainWindow):
     def _run_tool(self, name, arguments):
         label = LABELS.get(name, name.capitalize())
         runner = ToolRunner(TOOLS[name], self.files, arguments, self)
-        runner.succeeded.connect(lambda ids: self._tool_done(label, ids))
+        if name in FROM_PDF:  # pictures and text are not opened here
+            folder = arguments["folder"]
+            runner.succeeded.connect(lambda ids: self._files_saved(label, folder, ids))
+        elif name == "compress":
+            source = self.files.path(arguments["file_id"])
+            runner.succeeded.connect(lambda ids: self._compress_done(source, ids))
+        else:
+            runner.succeeded.connect(lambda ids: self._tool_done(label, ids))
         runner.failed.connect(lambda message: self._tool_failed(label, message))
         self._start(runner, f"Running {label}...")
 
@@ -386,6 +492,39 @@ class MainWindow(QMainWindow):
             )
         names = paths[0].name if len(paths) == 1 else f"{len(paths)} files"
         self.statusBar().showMessage(f"{label} made {names}")
+        if note := getattr(file_ids, "note", ""):
+            QMessageBox.information(self, label, note)
+
+    def _files_saved(self, label, folder, results):
+        self._finish_runner()
+        count = len(results)
+        what = self.files.path(results[0]).name if count == 1 else f"{count} files"
+        self.statusBar().showMessage(f"{label} saved {what}")
+        message = f"Saved {what} in:\n{Path(folder)}"
+        if results.note:
+            message += f"\n\n{results.note}"
+        QMessageBox.information(self, label, message)
+
+    def _compress_done(self, source, file_ids):
+        before = _size_text(source.stat().st_size)
+        if not file_ids:
+            self._finish_runner()
+            self.statusBar().showMessage("Compress: no smaller file was possible")
+            QMessageBox.information(
+                self,
+                "Compress",
+                f"{source.name} is {before} and could not be made smaller.\n"
+                "No new file was made.",
+            )
+            return
+        size = self.files.path(file_ids[0]).stat().st_size
+        saved = 100 - 100 * size / source.stat().st_size
+        self._tool_done("Compress", file_ids)
+        QMessageBox.information(
+            self,
+            "Compress",
+            f"Before: {before}\nAfter: {_size_text(size)} ({saved:.0f}% smaller)",
+        )
 
     def _tool_failed(self, label, message):
         self._finish_runner()
@@ -420,3 +559,9 @@ class MainWindow(QMainWindow):
         if self.runner is not None:
             self.runner.wait()  # let the tool finish writing its file
         super().closeEvent(event)
+
+
+def _size_text(size):
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.2f} MB"

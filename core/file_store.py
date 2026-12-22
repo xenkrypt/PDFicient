@@ -1,4 +1,5 @@
 """Gives every file an ID, so tools never pass file paths around."""
+import io
 import os
 from pathlib import Path
 
@@ -33,22 +34,31 @@ class FileStore:
         return self._paths[file_id]
 
     def save(self, writer, name):
-        """Write a new PDF to the output folder and return its ID.
+        """Write a new PDF to the output folder and return its ID."""
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        return self.save_bytes(buffer.getvalue(), name)
+
+    def save_bytes(self, data, name, folder=None):
+        """Write data to a new file and return its ID.
+
+        The file goes in the output folder unless another folder is given.
 
         An existing file is never replaced: "merged.pdf" is followed by
         "merged (2).pdf".
         """
-        self.output_folder.mkdir(parents=True, exist_ok=True)
+        folder = Path(folder or self.output_folder)
+        folder.mkdir(parents=True, exist_ok=True)
         stem, suffix = Path(name).stem, Path(name).suffix
-        path = self.output_folder / name
+        path = folder / name
         number = 1
         while path.exists():
             number += 1
-            path = self.output_folder / f"{stem} ({number}){suffix}"
+            path = folder / f"{stem} ({number}){suffix}"
 
         with path.open("xb") as stream:  # "x" refuses to overwrite
             try:
-                writer.write(stream)
+                stream.write(data)
             except BaseException:
                 stream.close()
                 path.unlink()  # do not leave a half-written file
